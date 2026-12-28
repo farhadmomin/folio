@@ -1,0 +1,88 @@
+//! What Folio remembers between uses: where each PDF was left.
+//! It is a small text file in the user's local app data, and never leaves this computer.
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    pub page: usize,
+    /// How far down the page, in page points.
+    pub top: f32,
+    /// None if the page is fitted to the window.
+    pub zoom: Option<f32>,
+}
+
+const MOST: usize = 300;
+
+pub fn folder() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("folio-test-{}-store", std::process::id()));
+    }
+    std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("Folio")
+}
+
+fn key(p: &Path) -> String {
+    let full = std::path::absolute(p).unwrap_or_else(|_| p.to_owned());
+    full.to_string_lossy().to_lowercase()
+}
+
+fn read(dir: &Path) -> Vec<(String, Place)> {
+    let text = std::fs::read_to_string(dir.join("places.txt")).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| {
+            let mut v = l.split('\t');
+            let (page, top, zoom) = (v.next()?.parse().ok()?, v.next()?.parse().ok()?, v.next()?.parse::<f32>().ok()?);
+            Some((v.next()?.to_string(), Place { page, top, zoom: (zoom > 0.0).then_some(zoom) }))
+        })
+        .collect()
+}
+
+/// Other windows may write at the same time, so the file is swapped in whole.
+fn swap(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, dir.join(name)).inspect_err(|_| _ = std::fs::remove_file(&tmp))
+}
+
+pub fn place(dir: &Path, p: &Path) -> Option<Place> {
+    let k = key(p);
+    read(dir).into_iter().find(|e| e.0 == k).map(|e| e.1)
+}
+
+pub fn keep(dir: &Path, p: &Path, at: Place) {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let k = key(p);
+    let mut all = read(dir);
+    all.retain(|e| e.0 != k);
+    all.insert(0, (k, at));
+    all.truncate(MOST);
+    let text: String = all.iter().map(|(k, a)| format!("{}\t{:.1}\t{:.3}\t{k}\n", a.page, a.top, a.zoom.unwrap_or(0.0))).collect();
+    let _ = swap(dir, "places.txt", &text);
+}
+
+/// Remembering is on unless it was turned off.
+pub fn remembers(dir: &Path) -> bool {
+    !dir.join("forget").exists()
+}
+
+pub fn set_remember(dir: &Path, on: bool) {
+    if on {
+        let _ = std::fs::remove_file(dir.join("forget"));
+    } else {
+        clear(dir);
+        let _ = swap(dir, "forget", "Folio does not remember where PDFs were left.\n");
+    }
+}
+
+/// Delete remembered places and leftovers of updates. Returns how many places there were.
+pub fn clear(dir: &Path) -> usize {
+    let n = read(dir).len();
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if name == "places.txt" || name.ends_with(".tmp") || name.starts_with("update-") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+    n
+}

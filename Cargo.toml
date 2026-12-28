@@ -1,0 +1,39 @@
+[package]
+name = "folio"
+version = "0.2.0"
+edition = "2024"
+description = "Folio: a small, fast PDF viewer and editor"
+
+[dependencies]
+# DirectX 12, not "glow" (OpenGL): with OpenGL the window stayed blank in 15 of 16 starts on an NVIDIA GTX 1650 SUPER.
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "wgpu_no_default_features"] }
+wgpu = { version = "30.0", default-features = false, features = ["std", "dx12", "wgsl"] }
+hayro = "0.10"
+hayro-cmap = "0.1.2"
+lopdf = { version = "0.48", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp", "gif"] }
+crc32fast = "1.5"
+rfd = { version = "0.18", default-features = false }
+
+[dependencies.windows]
+version = "0.101"
+features = [
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Printing",
+    "Win32_Security_Cryptography", "Win32_Storage_Xps", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = 3
+strip = true
+
+incremental = true
+
+[profile.release.package."*"]
+opt-level = 2

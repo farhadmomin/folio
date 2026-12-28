@@ -1,0 +1,170 @@
+# Folio
+
+A small, fast PDF viewer and editor for Windows, written in Rust.
+
+**The name.** A folio is a leaf of a book, and the word for a page number. It is short and easy to say.
+Alternatives: **Leaflet**, **Quire** (a gathered set of pages), **Vellum**. None has been checked for trademarks.
+
+## Build and run
+
+```powershell
+./build.ps1
+```
+
+The program is `target\release\folio.exe`. It needs no installer or extra files. Open a PDF with Ctrl+O,
+by dropping it on the window, or by passing its path as an argument. `./build.ps1 test` runs the tests.
+`./build.ps1 test --ignored` runs the slower ones that need Microsoft Print to PDF and Microsoft Word.
+
+The build needs Rust's `x86_64-pc-windows-gnu` toolchain, plus `dlltool` and `windres` from Strawberry Perl.
+`.cargo/config.toml` sets where those two are.
+
+**The icon.** One strip of paper, folded into an F, with a highlighter stroke as the middle arm.
+`assets/make_icon.py` draws it (needs Python with Pillow).
+
+## Feature survey
+
+Compared with Acrobat, Foxit, PDF-XChange, SumatraPDF and Okular in December 2026, from web search summaries of
+product pages and reviews. Rows about links, bookmarks, passwords for opening files, and annotations come from
+general knowledge.
+
+| Need | Feature | Folio 0.1 |
+|---|---|---|
+| Essential | Continuous scroll, zoom, fit width, go to page | Yes |
+| Essential | Page thumbnails | Yes |
+| Essential | Find in document | Yes |
+| Essential | Select and copy text | Yes |
+| Essential | Save, save as, undo, redo, unsaved-changes prompt | Yes |
+| Essential | Highlight, pen, box, typed text | Yes, as standard PDF annotations |
+| Essential | Rotate, delete, reorder, insert and extract pages | Yes |
+| Essential | Print, with page subsets | Yes |
+| Expected | OCR for scanned pages | Yes |
+| Expected | Convert to Word, text, PNG, JPEG, or a PDF of chosen pages | Yes |
+| Expected | Make a PDF from pictures or a Word file | Yes |
+| Expected | Night mode | Yes |
+| Expected | Cover an area in white | Yes, but only visually: the content stays in the file |
+| Expected | Clickable links, contents panel from bookmarks | Yes |
+| Advanced | Add, rename or move bookmarks | Not yet |
+| Expected | Fill in forms, add a signature image | Yes |
+| Expected | Open files that need a password | Not yet |
+| Expected | Move or delete an existing annotation | Not yet, only undo |
+| Expected | Change the text already in a PDF | Yes, one line at a time |
+| Expected | True redaction (Acrobat Pro, Foxit) | Yes |
+| Expected | Several files at once | Yes, each in its own window. No tabs yet |
+| Expected | Reopen a file where it was left (SumatraPDF, Okular) | Yes |
+| Advanced | Password protection, watermark, headers, footers and page numbers (Foxit) | Not yet |
+| Advanced | Compare two versions (Acrobat Pro, Foxit) | Not yet |
+| Advanced | Stamps and measuring (PDF-XChange), Bates numbers, digital signatures | Not yet |
+
+Suggested order for what comes next: moving and
+deleting annotations, passwords, tabs, watermark and page numbers, compare.
+
+## Links and contents
+
+With the Select tool, point at a link to see where it goes, then click it. Links to a place in the PDF jump there;
+web and mail addresses open in your usual program. Folio does not open links that start programs, open other files
+or run scripts, and says so. Addresses that are only printed as text are not links.
+
+If the PDF has bookmarks, a **Contents** tab appears above the thumbnails. The current section is green, and the
+arrows fold and unfold. **Back** at the bottom, or Alt+Left, returns to where you were.
+
+## Forms and signature
+
+Fields you can fill in are tinted green. With the Select tool, click a text box to type, click a tick box or round
+button to set it, and click a list to choose. Tab goes to the next text box or list, Shift+Tab to the one before,
+Enter finishes a one-line box, and Esc leaves it unchanged.
+
+**Sign** in the bottom bar makes a signature: draw it, or use a photo or scan of it, and Folio removes the paper.
+Then drag it into place, drag the green dot to resize it, and press **Place here** or Enter. Clicking an empty
+signature field puts it there. The signature is remembered only until you close Folio.
+
+- This is a picture of a signature. It does not prove who signed or that the file is unchanged, as a digital
+  signature with a certificate does.
+- Forms can be filled with Western European letters only.
+- Calculations and checks written as scripts in a form do not run. Forms made only with Adobe's old XFA format
+  cannot be filled in.
+- Buttons, fields marked read-only and password-protected PDFs are left alone.
+
+## Editing text
+
+Choose **Edit text** (E) and click a line. Type, then press Enter. The bar at the bottom sets size and color or
+deletes the line, and dragging a line moves it. Words you do not touch keep their own font, size and color.
+
+- One line at a time: a longer line is not wrapped onto the next.
+- PDFs often hold only the letters they use. Folio looks for a missing letter on nearby pages, then uses a similar
+  standard font and says so. Letters outside Western European that the PDF's font lacks are refused.
+- Every change is read back first. If anything else on the page would move, the change is refused.
+- Scans hold pictures of text, which cannot be changed this way. Protected files cannot be edited.
+
+## Redaction
+
+**Redact** deletes content from the PDF, while **Cover** only hides it. Drag over what should go, or search for a
+word and press **Mark found**. Click a mark to take it away. Then press **Remove**. Saving, printing and converting
+wait until the marks are removed or cleared, and the first save asks for a new name so the original stays.
+
+- Text, drawings and picture pixels under a mark are deleted. So are notes, links and form fields that touch it, and
+  bookmark titles, document properties and screen reader text that repeat it.
+- The page is read and drawn again as a check. If a page cannot be cleaned safely, it becomes a picture with the
+  marked areas black. Its other text stays searchable. Folio says which pages.
+- If the same text is still on a page, Folio names the page. It cannot recognize text inside pictures, and it does not
+  look into attached files.
+- The size of a black box still shows how long the text was.
+- Undo works until the PDF is closed. The original file and other copies are not changed.
+
+## Windows, places and updates
+
+- Each PDF can have its own window: **File > Open in new window**, or pick or drop several PDFs at once.
+- **Reopen where I left off** keeps the page, position and zoom of the last 300 PDFs in
+  `%LOCALAPPDATA%\Folio\places.txt`, together with their file paths. It stays on this computer. Turning it off, or
+  **Delete cache**, removes the list.
+- **Check for updates** asks GitHub for the newest release, only when pressed. `assets/updates.txt` holds the address
+  of the repository with the releases. A release needs `folio.exe` and `version.txt`, which `./build.ps1 release` makes.
+
+## Print, OCR and convert
+
+All three share the same page choices: all pages, the current page, or a range such as `1-5, 8, 11-`,
+then odd only or even only.
+
+**Print** adds reverse order, copies, 1, 2 or 4 pages per side, fit to paper or actual size, and quality.
+"Both sides by hand" is for printers that print one side at a time: it prints the fronts, waits while you
+turn the stack over, then prints the backs. Try it with 4 pages first to learn which way your stack goes.
+"Paper and tray" opens the printer's own settings.
+
+**OCR** uses the recognition built into Windows, so nothing leaves the PC. It adds invisible text over the
+scan, and follows pages that were scanned slightly crooked. Languages come from Windows settings. Text is
+stored in Western European characters only.
+
+**Convert** to Word keeps paragraphs, type sizes, pictures, and tables whose rows and columns are drawn with
+lines, including merged cells. It does not copy the exact layout, fonts or colors. Tables without lines
+are guessed from three or more rows with aligned columns, so check them: some may be missed or wrongly made. Charts and drawings made of shapes become pictures, with their labels inside the picture. For scans, run OCR first. Opening a picture or a Word file turns it into a new PDF; Word files need Microsoft Word installed.
+
+## Shortcuts
+
+| Keys | Action |
+|---|---|
+| Ctrl+O, Ctrl+S, Ctrl+Shift+S | Open, save, save as |
+| Ctrl+N, Ctrl+Shift+O | New window, open in new windows |
+| Ctrl+P | Print |
+| Ctrl+Z, Ctrl+Y | Undo, redo |
+| Ctrl+F, Enter | Find, next match |
+| Ctrl+wheel, Ctrl+plus, Ctrl+minus, Ctrl+0 | Zoom, fit width |
+| Page Up, Page Down, Home, End | Move between pages |
+| Alt+Left | Back, after a link or bookmark |
+| V, E, H, P, R, T, W, X | Select, edit text, highlight, pen, box, text, cover, redact |
+| Enter, Escape | Finish or cancel editing a line |
+
+## How it works
+
+- `src/main.rs`: window and tools, using egui, drawn with DirectX 12.
+- `src/engine.rs`: background page drawing and text positions, using hayro.
+- `src/edit.rs`: changes to the PDF, using lopdf.
+- `src/retype.rs`: changes text already in a page.
+- `src/redact.rs`: deletes marked content and checks the result.
+- `src/store.rs`: remembered places. `src/update.rs`: updates from GitHub.
+- `src/links.rs`: reads links and bookmarks.
+- `src/forms.rs`: reads and fills in form fields. `src/sign.rs`: forms and signatures in the window.
+- `src/dialogs.rs`: the print, OCR and convert dialogs. `src/pick.rs`: the page choices they share.
+- `src/print.rs`, `src/ocr.rs`, `src/convert.rs`: the work behind each dialog.
+- `src/word.rs`: finds pictures, drawings and tables, and writes the Word file.
+- `src/tests.rs`: page, annotation and text checks, plus simulated mouse and keyboard use.
+
+Text added with the Text tool uses Helvetica and Western European characters; other characters become `?`.

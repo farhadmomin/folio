@@ -1,0 +1,7 @@
+# Link with the GCC bundled with Rust. Another GCC on PATH links a different C runtime, and programs then crash.
+# The bundled dlltool cannot run on its own, so that tool and windres come from Strawberry Perl's MinGW.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes", "-C", "dlltool=C:/Strawberry/c/bin/dlltool.exe"]
+
+[env]
+WINDRES = "C:/Strawberry/c/bin/windres.exe"
