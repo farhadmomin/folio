@@ -13,6 +13,7 @@ mod redact;
 mod retype;
 mod sign;
 mod store;
+mod uninstall;
 mod update;
 mod word;
 
@@ -1278,6 +1279,10 @@ impl Folio {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--uninstall") {
+        uninstall::run(std::env::args_os().nth(2).is_some_and(|a| a == "--quiet"));
+        return Ok(());
+    }
     if let Ok(exe) = std::env::current_exe() { update::tidy(&exe); }
     let icon = egui::IconData { rgba: include_bytes!("../assets/folio.rgba").to_vec(), width: 64, height: 64 };
     let opt = eframe::NativeOptions {

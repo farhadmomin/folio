@@ -1247,8 +1247,12 @@ fn places_and_updates() {
     std::fs::write(&exe, b"old").unwrap();
     let new = b"MZ new program";
     let r = update::parse(&format!("9.0.0 {} {}\n", new.len(), update::sha(new))).unwrap();
-    assert!(update::replace(&exe, b"MZ new progra!", &r).is_err() && std::fs::read(&exe).unwrap() == b"old");
-    update::replace(&exe, new, &r).unwrap();
+    let setup = dir.join("setup.exe");
+    std::fs::write(&setup, b"MZ new progra!").unwrap();
+    assert!(update::unpack(&setup, &r).unwrap_err().contains("damaged"));
+    std::fs::remove_file(setup).unwrap();
+    assert!(update::replace(&exe, b"<html>").is_err() && std::fs::read(&exe).unwrap() == b"old");
+    update::replace(&exe, new).unwrap();
     assert_eq!(std::fs::read(&exe).unwrap(), new);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     update::tidy(&exe);

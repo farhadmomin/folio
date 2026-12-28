@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 
 /// Where releases are, such as https://github.com/NAME/folio-releases. Empty until it is set up.
 const HOME: &str = include_str!("../assets/updates.txt");
+const SETUP: &str = "folio-setup.exe";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The contents of `version.txt` in a release: version, size in bytes and SHA-256.
+/// The contents of `version.txt` in a release: version, then size in bytes and SHA-256 of the setup.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
     pub version: String,
@@ -87,9 +88,12 @@ pub fn sha(b: &[u8]) -> String {
 
 pub fn install(dir: &Path, r: &Release) -> State {
     let f = dir.join(format!("update-{}.exe", std::process::id()));
-    let done = fetch(HOME.trim().trim_end_matches('/'), "folio.exe", &f)
-        .and_then(|_| std::fs::read(&f).map_err(|e| e.to_string()))
-        .and_then(|b| std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| replace(&exe, &b, r)));
+    let done = fetch(HOME.trim().trim_end_matches('/'), SETUP, &f).and_then(|_| {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        replace(&exe, &unpack(&f, r)?)?;
+        crate::uninstall::note_version(&exe, &r.version);
+        Ok(())
+    });
     let _ = std::fs::remove_file(&f);
     match done {
         Ok(()) => State::Installed(r.version.clone()),
@@ -97,9 +101,23 @@ pub fn install(dir: &Path, r: &Release) -> State {
     }
 }
 
+/// Check the downloaded setup, and let it unpack the new program.
+pub fn unpack(setup: &Path, r: &Release) -> Result<Vec<u8>, String> {
+    let bad = || "The download is damaged, so nothing was changed. Please try again.".to_string();
+    let b = std::fs::read(setup).map_err(|e| e.to_string())?;
+    if b.len() != r.size || sha(&b) != r.sha {
+        return Err(bad());
+    }
+    let to = setup.with_extension("program");
+    let ok = std::process::Command::new(setup).arg("/extract").arg(&to).status().is_ok_and(|s| s.success());
+    let new = std::fs::read(&to);
+    let _ = std::fs::remove_file(&to);
+    new.ok().filter(|_| ok).ok_or_else(bad)
+}
+
 /// Put a new program in place of `exe`. Windows lets a running program be renamed, but not overwritten.
-pub fn replace(exe: &Path, new: &[u8], r: &Release) -> Result<(), String> {
-    if new.len() != r.size || !new.starts_with(b"MZ") || sha(new) != r.sha {
+pub fn replace(exe: &Path, new: &[u8]) -> Result<(), String> {
+    if !new.starts_with(b"MZ") {
         return Err("The download is damaged, so nothing was changed. Please try again.".into());
     }
     let fail = |e: std::io::Error| format!("Folio could not replace itself, so nothing was changed: {e}");

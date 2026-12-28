@@ -1104,6 +1104,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "folio-setup"
+version = "0.2.0"
+dependencies = [
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "font-types"
 version = "0.12.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

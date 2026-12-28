@@ -117,7 +117,8 @@ wait until the marks are removed or cleared, and the first save asks for a new n
   `%LOCALAPPDATA%\Folio\places.txt`, together with their file paths. It stays on this computer. Turning it off, or
   **Delete cache**, removes the list.
 - **Check for updates** asks GitHub for the newest release, only when pressed. `assets/updates.txt` holds the address
-  of the repository with the releases. A release needs `folio.exe` and `version.txt`, which `./build.ps1 release` makes.
+  of the repository with the releases. A release needs `folio-setup.exe` and `version.txt`, which
+  `./build.ps1 release` puts in `target\dist`. Raise the version in `Cargo.toml` and `setup/Cargo.toml` first.
 
 ## Print, OCR and convert
 
@@ -136,6 +137,13 @@ stored in Western European characters only.
 **Convert** to Word keeps paragraphs, type sizes, pictures, and tables whose rows and columns are drawn with
 lines, including merged cells. It does not copy the exact layout, fonts or colors. Tables without lines
 are guessed from three or more rows with aligned columns, so check them: some may be missed or wrongly made. Charts and drawings made of shapes become pictures, with their labels inside the picture. For scans, run OCR first. Opening a picture or a Word file turns it into a new PDF; Word files need Microsoft Word installed.
+
+## Install
+
+`folio-setup.exe` installs Folio for the current user, without administrator rights, in
+`%LOCALAPPDATA%\Programs\Folio`. It adds a Start menu shortcut and an entry under **Open with** for PDFs, but does not
+change the default PDF program. Remove it in **Settings > Apps**. The setup is not signed, so Windows may warn about an
+unknown publisher.
 
 ## Shortcuts
 
@@ -159,7 +167,8 @@ are guessed from three or more rows with aligned columns, so check them: some ma
 - `src/edit.rs`: changes to the PDF, using lopdf.
 - `src/retype.rs`: changes text already in a page.
 - `src/redact.rs`: deletes marked content and checks the result.
-- `src/store.rs`: remembered places. `src/update.rs`: updates from GitHub.
+- `src/store.rs`: remembered places. `src/update.rs`: updates from GitHub. `src/uninstall.rs`: removes an installed Folio.
+- `setup/`: the setup program, with the packed `folio.exe` inside.
 - `src/links.rs`: reads links and bookmarks.
 - `src/forms.rs`: reads and fills in form fields. `src/sign.rs`: forms and signatures in the window.
 - `src/dialogs.rs`: the print, OCR and convert dialogs. `src/pick.rs`: the page choices they share.
