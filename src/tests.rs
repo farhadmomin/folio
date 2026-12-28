@@ -1282,3 +1282,35 @@ fn reopen_where_it_was_left() {
     assert_eq!(r.app.cur, 0);
     for p in [f, g] { std::fs::remove_file(p).unwrap(); }
 }
+
+/// The Update button against the real release on GitHub. Run it on a copy: an older version replaces its own file.
+#[test]
+#[ignore]
+fn update_from_github() {
+    use crate::update;
+    let ctx = egui::Context::default();
+    let app = Folio::new(&ctx, None);
+    let mut r = Robot { ctx, app, time: 0.0, labels: vec![] };
+    let done = |r: &mut Robot| {
+        for _ in 0..6000 {
+            r.frame(vec![]);
+            if !matches!(r.app.update, Some(update::State::Asking | update::State::Fetching(_))) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        r.frame(vec![]);
+        println!("{:?}", r.labels.iter().map(|l| &l.0).filter(|l| l.contains("Folio") || l.contains("version")).collect::<Vec<_>>());
+    };
+    r.frame(vec![]);
+    r.press("File");
+    r.frame(vec![]);
+    r.press("Check for updates…");
+    done(&mut r);
+    if let Some(update::State::Found(new)) = &r.app.update {
+        let new = new.version.clone();
+        r.press("Download and install");
+        done(&mut r);
+        assert!(matches!(&r.app.update, Some(update::State::Installed(v)) if *v == new));
+    } else {
+        assert!(matches!(r.app.update, Some(update::State::Newest)));
+    }
+}
