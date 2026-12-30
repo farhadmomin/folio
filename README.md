@@ -2,6 +2,8 @@
 
 A small, fast PDF viewer and editor for Windows, written in Rust.
 
+**[Download Folio](https://github.com/farhadmomin/folio-releases/releases/latest/download/folio-setup.exe)** for Windows, or build it yourself as described below.
+
 **The name.** A folio is a leaf of a book, and the word for a page number. It is short and easy to say.
 Alternatives: **Leaflet**, **Quire** (a gathered set of pages), **Vellum**. None has been checked for trademarks.
 
@@ -202,3 +204,8 @@ unknown publisher.
 - `src/tests.rs`: page, annotation and text checks, plus simulated mouse and keyboard use.
 
 Text added with the Text tool uses Helvetica and Western European characters; other characters become `?`.
+
+## License
+
+Folio is open source under the [MIT license](LICENSE). [THIRD-PARTY.txt](THIRD-PARTY.txt) holds the licenses of the
+packages and fonts it is built from. `assets/make_notices.py` writes that file again when they change.
