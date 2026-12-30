@@ -1,5 +1,6 @@
 use crate::convert::{self, To};
 use crate::pick::{From, Pick, Subset};
+use crate::print::{Order, Scale, Turn};
 use crate::{Folio, dialogs, edit, engine, engine::Kind, ocr, print};
 use eframe::egui::{self, Event};
 use lopdf::{Document, Object, Stream, dictionary};
@@ -139,9 +140,19 @@ impl Robot {
 
     /// Screen position of a point on page 1, given in page points.
     fn at(&self, x: f32, y: f32) -> egui::Pos2 {
-        let z = self.app.zoom;
-        let left = 140.0 + (960.0 - 612.0 * z) / 2.0;
-        egui::pos2(left + x * z, 42.0 + 14.0 + y * z)
+        self.app.spot(0, self.noted("page 1").unwrap().min, self.app.zoom).pos([x, y])
+    }
+
+    /// Where something without text was drawn.
+    fn noted(&self, name: &str) -> Option<egui::Rect> {
+        self.ctx.data(|d| d.get_temp::<std::collections::HashMap<String, egui::Rect>>(egui::Id::NULL)).unwrap_or_default().get(name).copied()
+    }
+
+    /// Click an icon by its name.
+    fn icon(&mut self, name: &str) {
+        for _ in 0..10 { self.frame(vec![]); }
+        let r = self.noted(name).unwrap_or_else(|| panic!("no icon {name}"));
+        self.click(r.center());
     }
 
     fn button(&mut self, pos: egui::Pos2, pressed: bool) {
@@ -343,18 +354,25 @@ fn conversions() {
 #[test]
 #[ignore]
 fn print_subsets_to_file() {
+    // Every printer must be able to list its papers and draw a preview.
+    let b = Arc::new(sample(&["one"]));
+    for p in print::printers().0 {
+        let (sizes, set) = (print::sizes(&p), print::settings(&p, None, false));
+        let v = print::preview(&b, &p, set.as_ref(), &[0], &Default::default()).map(|v| (v.mm, v.scale));
+        println!("{p}: {} papers, {:?}, {v:?}", sizes.len(), sizes.iter().take(4).map(|s| &s.name).collect::<Vec<_>>());
+    }
+    assert!(print::sizes("Microsoft Print to PDF").iter().any(|s| s.id == 9 && s.name.contains("210 × 297")));
     let lines = ["Page one", "Page two", "Page three", "Page four", "Page five"];
     let b = Arc::new(sample(&lines));
-    let run = |pages: &[usize], per_side, actual_size| {
-        let out = std::env::temp_dir().join(format!("folio-print-{}-{per_side}-{actual_size}-{}.pdf", run(), pages.len()));
+    let run = |pages: &[usize], layout: print::Layout, paper: Option<i16>| {
+        let out = std::env::temp_dir().join(format!("folio-print-{}-{}-{paper:?}-{}.pdf", run(), layout.per_side(), pages.len()));
         let _ = std::fs::remove_file(&out);
         let job = print::Job {
             printer: "Microsoft Print to PDF".into(),
-            settings: print::settings("Microsoft Print to PDF", None, false),
+            settings: print::settings("Microsoft Print to PDF", None, false).map(|s| s.with("Microsoft Print to PDF", paper, None)),
             name: "Folio test".into(),
-            sides: print::sides(pages, per_side, 1),
-            per_side,
-            actual_size,
+            sides: print::sides(pages, layout.per_side(), 1),
+            layout,
             max_dpi: 300.0,
             output: Some(out.clone()),
         };
@@ -373,19 +391,23 @@ fn print_subsets_to_file() {
         }
         panic!("nothing was printed");
     };
+    let one = print::Layout::default();
     let even = Pick { subset: Subset::Even, ..Default::default() }.pages(0, 5).unwrap();
-    assert_eq!(run(&even, 1, false).0, ["Page two", "Page four"]);
+    assert_eq!(run(&even, one, None).0, ["Page two", "Page four"]);
     let odd = Pick { subset: Subset::Odd, reverse: true, ..Default::default() }.pages(0, 5).unwrap();
-    assert_eq!(run(&odd, 1, true).0, ["Page five", "Page three", "Page one"]);
-    let (two_up, d) = run(&[0, 1, 2], 2, false);
-    assert_eq!(engine::page_info(&d).unwrap().len(), 2);
+    assert_eq!(run(&odd, print::Layout { scale: Scale::Actual, ..one }, None).0, ["Page five", "Page three", "Page one"]);
+    let (two_up, d) = run(&[0, 1, 2], one.sheet_of(2), Some(9));
+    // Two upright pages share an A4 sheet on its side.
+    let size = |d: &Arc<Vec<u8>>| engine::page_info(d).unwrap().iter().map(|p| p.0.map(|v| (v / 72.0 * 25.4).round() as i32)).collect::<Vec<_>>();
+    assert_eq!(size(&d), [[297, 210]; 2]);
+    assert!(two_up[0].contains("Page one") && two_up[0].contains("Page two"), "{two_up:?}");
+    // Another paper, and an orientation that was asked for.
+    let (_, d) = run(&[0], one, Some(11));
+    assert_eq!(size(&d), [[148, 210]]);
+    let (four, d) = run(&[0, 1, 2, 3, 4], print::Layout { turn: Turn::Landscape, border: true, ..one.sheet_of(4) }, Some(8));
+    assert_eq!(size(&d), [[420, 297]; 2]);
     if let Ok(p) = std::env::var("FOLIO_PRINT") { std::fs::write(p, &d[..]).unwrap(); }
-    // The sheet is turned, so read it upright.
-    let mut t = edit::load(&d).unwrap();
-    edit::rotate(&mut t, 0, 270).unwrap();
-    let up = Arc::new(edit::save(&mut t).unwrap());
-    let read: String = ocr_all(&up, false)[0].1.iter().map(|w| w.s.clone() + " ").collect();
-    assert!(read.contains("Page one") && read.contains("Page two"), "{read} {two_up:?}");
+    assert!(four[0].contains("Page four") && four[1].contains("Page five"), "{four:?}");
 }
 
 /// Needs Microsoft Word. Run with: ./build.ps1 test --ignored
@@ -414,14 +436,166 @@ fn print_dialog_choices() {
     assert_eq!(r.app.pick.pages(0, 5).unwrap(), [3, 1]);
     r.press("Both sides by hand");
     r.press("2");
-    let Some(dialogs::Dialog::Print(p)) = &r.app.dialog else { panic!("closed") };
-    assert!(p.per_side == 2 && p.sides == dialogs::Sides::ByHand);
+    r.press("Landscape");
+    let printed = |r: &Robot| {
+        let Some(dialogs::Dialog::Print(p)) = &r.app.dialog else { panic!("closed") };
+        (p.layout, p.sides == dialogs::Sides::ByHand, p.seen.as_ref().map(|s| s.1), p.sizes.len())
+    };
+    // Wait until the preview shows the sheet on its side.
+    for _ in 0..300 {
+        r.frame(vec![]);
+        if printed(&r).2.is_some_and(|mm| mm.0 > mm.1) || printed(&r).3 == 0 { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (l, by_hand, mm, papers) = printed(&r);
+    assert!(l.per_side() == 2 && l.turn == Turn::Landscape && by_hand);
+    assert!(papers == 0 || mm.is_some_and(|mm| mm.0 > mm.1), "{mm:?}");
+    r.press("1");
+    r.press("Actual size");
+    assert_eq!(printed(&r).0.scale, Scale::Actual);
     // Shortcuts must not reach the page behind the dialog.
     r.key(egui::Key::H, Default::default());
     assert!(r.app.tool == crate::Tool::Select);
     r.press("Cancel");
     r.frame(vec![]);
     assert!(r.app.dialog.is_none() && r.app.work.is_none());
+    std::fs::remove_file(f).unwrap();
+}
+
+/// A page of 200 by 300 points with a black square in its top left corner.
+fn cornered() -> Arc<Vec<u8>> {
+    let mut d = edit::load(&page_with("0 g 0 0 m 0 260 40 40 re f", vec![])).unwrap();
+    let id = edit::pages(&d)[0];
+    d.get_dictionary_mut(id).unwrap().set("MediaBox", vec![0.into(), 0.into(), 200.into(), 300.into()]);
+    Arc::new(edit::save(&mut d).unwrap())
+}
+
+#[test]
+fn pages_on_paper() {
+    let one = print::Layout::default();
+    let (up, wide, a4) = ((200.0, 300.0), (300.0, 200.0), (210.0, 297.0));
+    let at = |l: print::Layout, page| l.arrange(page, a4);
+    assert_eq!((at(one, up), at(one, wide)), ((1, 1, false), (1, 1, true)));
+    assert_eq!((at(one.sheet_of(2), up), at(one.sheet_of(2), wide)), ((2, 1, true), (1, 2, false)));
+    assert_eq!(at(one.sheet_of(4), up), (2, 2, false));
+    assert_eq!(at(print::Layout { turn: Turn::Portrait, ..one.sheet_of(6) }, up), (2, 3, false));
+    assert_eq!(at(print::Layout { turn: Turn::Landscape, ..one }, up), (1, 1, true));
+    // Typed rows and columns stay as they are.
+    assert_eq!(at(print::Layout { cols: 3, rows: 1, swap: false, ..one }, up), (3, 1, true));
+    assert_eq!([1, 2, 4, 6, 9, 16].map(|n| one.sheet_of(n).per_side()), [1, 2, 4, 6, 9, 16]);
+
+    // Draw on paper of 400 by 600 points, at 72 dpi, and measure the black squares.
+    let b = cornered();
+    let pdf = engine::open(&b).unwrap();
+    let paper = print::Paper { w: 400, h: 600, dpi: 72.0, full: (400.0, 600.0), from: (0.0, 0.0) };
+    let ink = |l: print::Layout, side: &[usize]| -> Option<[usize; 4]> {
+        let px = print::compose(&pdf, &hayro::RenderCache::new(), side, &l, &paper);
+        let on: Vec<_> = (0..400 * 600).filter(|i| px[i * 3] < 60).map(|i| (i % 400, i / 400)).collect();
+        Some([on.iter().map(|p| p.0).min()?, on.iter().map(|p| p.1).min()?, on.iter().map(|p| p.0).max()? + 1, on.iter().map(|p| p.1).max()? + 1])
+    };
+    let scaled = |s| ink(print::Layout { scale: s, ..one }, &[0]).unwrap();
+    assert_eq!(scaled(Scale::Fit), [0, 0, 80, 80]);
+    assert_eq!(scaled(Scale::Actual), [100, 150, 140, 190]);
+    assert_eq!(scaled(Scale::Shrink), [100, 150, 140, 190]);
+    assert_eq!(scaled(Scale::Percent(50.0)), [150, 225, 170, 245]);
+    // Twice as large as the paper: only the middle is printed.
+    assert_eq!(ink(print::Layout { scale: Scale::Percent(400.0), ..one }, &[0]), None);
+    // On paper lying on its side the page is turned, so its top left corner is at the top right.
+    let side = ink(print::Layout { turn: Turn::Landscape, ..one }, &[0]).unwrap();
+    assert!(side[2] == 400 && side[1] > 100, "{side:?}");
+    // Four on a sheet: the order decides which corner a lone page gets.
+    let four = |order| { let p = ink(print::Layout { order, ..one.sheet_of(4) }, &[0]).unwrap(); (p[0] >= 200, p[1] >= 300) };
+    assert_eq!((four(Order::Across), four(Order::AcrossBack)), ((false, false), (true, false)));
+    let second = |order| { let p = ink(print::Layout { order, ..one.sheet_of(4) }, &[0, 0]).unwrap(); (p[2] > 200, p[3] > 300) };
+    assert_eq!((second(Order::Across), second(Order::Down)), ((true, false), (false, true)));
+}
+
+/// Turning a page for reading leaves the file alone, and marks still land where they were drawn.
+#[test]
+fn turn_while_reading() {
+    let f = file("turn", &["Hello Folio", "second page"]);
+    let mut r = Robot::new(f.clone());
+    let before = r.app.bytes.clone().unwrap();
+    for turn in 1..=3u8 {
+        r.key(egui::Key::R, egui::Modifiers::COMMAND);
+        for _ in 0..5 { r.frame(vec![]); }
+        assert_eq!(r.app.turns, [turn, 0]);
+        let page = r.noted("page 1").unwrap();
+        assert_eq!(page.width() > page.height(), turn % 2 == 1);
+        let q = r.app.spot(0, page.min, r.app.zoom);
+        let back = q.at(q.pos([73.0, 86.0]));
+        assert!((back[0] - 73.0).abs() < 0.1 && (back[1] - 86.0).abs() < 0.1, "{back:?}");
+    }
+    r.icon("Turn page");
+    assert_eq!(r.app.turns, [0, 0]);
+    r.key(egui::Key::R, egui::Modifiers::COMMAND);
+    for _ in 0..5 { r.frame(vec![]); }
+    // Select and highlight on the turned page.
+    let (a, b) = (r.at(73.0, 86.0), r.at(124.0, 86.0));
+    assert!((a.x - b.x).abs() < 1.0 && b.y > a.y);
+    r.drag(a, b);
+    assert_eq!(r.app.copied().as_deref(), Some("Hello"));
+    assert!(!r.app.dirty && Arc::ptr_eq(&before, r.app.bytes.as_ref().unwrap()));
+    r.key(egui::Key::H, Default::default());
+    r.drag(a, b);
+    let d = edit::load(r.app.bytes.as_ref().unwrap()).unwrap();
+    let id = edit::pages(&d)[0];
+    assert!(edit::inherited(&d, id, b"Rotate").is_none_or(|o| o.as_i64().unwrap() == 0));
+    assert_eq!((r.annots(), r.app.turns.clone()), (1, vec![1, 0]));
+    // Typing needs the page upright.
+    r.key(egui::Key::T, Default::default());
+    r.click(r.at(100.0, 300.0));
+    assert_eq!(r.app.turns, [0, 0]);
+    let at = r.app.typing.as_ref().unwrap().1;
+    assert!((at[0] - 100.0).abs() < 1.0 && (at[1] - 300.0).abs() < 1.0, "{at:?}");
+    r.key(egui::Key::Escape, Default::default());
+    r.icon("Menu");
+    r.press("Turn all pages left");
+    assert_eq!(r.app.turns, [3, 3]);
+    // Messages go away by themselves.
+    r.app.msg = "Hello".into();
+    for _ in 0..200 { r.frame(vec![]); }
+    assert!(r.app.msg.is_empty());
+    std::fs::remove_file(f).unwrap();
+}
+
+/// Every tool in the panel opens what it says.
+#[test]
+fn find_the_tools() {
+    use crate::ui::Panel;
+    let f = file("panel", &["one", "two", "three"]);
+    let mut r = Robot::new(f.clone());
+    for (name, p) in [("Edit a PDF", Panel::Edit), ("Add comments", Panel::Comment), ("Organize pages", Panel::Organize), ("Fill and sign", Panel::Sign), ("Redact", Panel::Redact), ("Create a PDF", Panel::Create)] {
+        r.press(name);
+        assert_eq!(r.app.panel, p);
+        r.icon("Back to all tools");
+        assert_eq!(r.app.panel, Panel::All);
+    }
+    r.press("Convert");
+    r.press("To text…");
+    assert!(matches!(r.app.dialog, Some(dialogs::Dialog::Convert { to: To::Text, .. })));
+    r.press("Cancel");
+    r.press("All tools");
+    r.press("Organize pages");
+    r.press("Move down");
+    r.settle();
+    assert!(text(r.app.bytes.as_ref().unwrap(), 0).contains("two"));
+    r.icon("Undo");
+    r.settle();
+    r.icon("Close panel");
+    assert!(!r.app.panel_open);
+    r.icon("Pages");
+    assert!(r.app.sidebar);
+    r.icon("Previous page");
+    let wide = r.app.zoom;
+    r.icon("Fit width");
+    for _ in 0..30 { r.frame(vec![]); }
+    assert!(r.app.whole && r.app.zoom < wide);
+    let page = r.noted("page 1").unwrap();
+    assert!(page.height() < 754.0, "{page:?}");
+    r.icon("Next page");
+    for _ in 0..30 { r.frame(vec![]); }
+    assert_eq!(r.app.cur, 1);
     std::fs::remove_file(f).unwrap();
 }
 
@@ -439,7 +613,7 @@ fn ocr_from_the_window() {
     let mut r = Robot { ctx, app, time: 0.0, labels: vec![] };
     r.settle();
     assert!(r.app.dirty && r.app.path.is_none());
-    r.press("OCR");
+    r.press("Scan and OCR");
     r.press("Recognize");
     for _ in 0..500 {
         r.frame(vec![]);
@@ -747,7 +921,8 @@ fn change_text_in_a_shared_form() {
 fn edit_text_from_the_window() {
     let f = file("retype", &["Hello Folio", "second page"]);
     let mut r = Robot::new(f.clone());
-    r.press("Edit text");
+    r.press("Edit");
+    assert!(r.app.tool == crate::Tool::Edit && r.app.panel == crate::ui::Panel::Edit);
     r.click(r.at(100.0, 88.0));
     assert_eq!(r.app.editing.as_ref().unwrap().text, "Hello Folio");
     r.key(egui::Key::End, Default::default());
@@ -861,14 +1036,14 @@ fn follow_links_in_the_window() {
     r.click(r.at(100.0, 82.0));
     wait(&mut r);
     assert!(r.app.cur == 1 && (r.app.top - 400.0).abs() < 3.0, "{} {}", r.app.cur, r.app.top);
-    r.press("Back");
+    r.icon("Back");
     wait(&mut r);
     assert!(r.app.cur == 0 && r.app.top < 1.0);
     r.click(r.at(100.0, 122.0));
     assert_eq!(r.app.msg, "Opened https://example.com/a?b=1");
     r.click(r.at(100.0, 162.0));
     assert!(r.app.msg.starts_with("Folio does not open"), "{}", r.app.msg);
-    r.press("Contents");
+    r.icon("Contents");
     r.press("Last page");
     wait(&mut r);
     assert_eq!(r.app.cur, 2);
@@ -1301,7 +1476,7 @@ fn update_from_github() {
         println!("{:?}", r.labels.iter().map(|l| &l.0).filter(|l| l.contains("Folio") || l.contains("version")).collect::<Vec<_>>());
     };
     r.frame(vec![]);
-    r.press("File");
+    r.icon("Menu");
     r.frame(vec![]);
     r.press("Check for updates…");
     done(&mut r);

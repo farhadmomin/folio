@@ -1,7 +1,8 @@
 //! The print, text recognition and convert dialogs, and the work they start.
 use crate::convert::{self, To};
 use crate::pick::{From, Pick, Subset};
-use crate::{Bytes, Folio, edit, engine, ocr, print, word};
+use crate::print::{Order, Scale, Turn};
+use crate::{Bytes, Folio, edit, engine, icons, ocr, print, word};
 use eframe::egui::{self, RichText};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -15,19 +16,225 @@ pub enum Sides {
     ByHand,
 }
 
+/// What the preview was drawn from.
+#[derive(Clone, PartialEq)]
+struct Shown {
+    printer: usize,
+    changes: usize,
+    side: Vec<usize>,
+    layout: print::Layout,
+}
+
 pub struct PrintUi {
     printers: Vec<String>,
     at: usize,
     settings: Option<print::Settings>,
+    /// Counts changes of the settings, so the preview knows when to redraw.
+    changes: usize,
+    pub sizes: Vec<print::Size>,
+    pub paper: i16,
     copies: usize,
-    pub per_side: usize,
+    pub layout: print::Layout,
+    /// Rows and columns are typed in.
+    custom: bool,
+    percent: f32,
     pub sides: Sides,
-    actual: bool,
     fine: bool,
+    /// The sheet in the preview.
+    pub sheet: usize,
+    pub seen: Option<(egui::TextureHandle, (f32, f32), f32)>,
+    trouble: String,
+    shown: Option<Shown>,
+    rx: Option<Receiver<Result<print::Preview, String>>>,
+}
+
+impl PrintUi {
+    fn new() -> Self {
+        let (printers, at) = print::printers();
+        let mut s = Self {
+            printers,
+            at,
+            settings: None,
+            changes: 0,
+            sizes: vec![],
+            paper: 0,
+            copies: 1,
+            layout: Default::default(),
+            custom: false,
+            percent: 100.0,
+            sides: Sides::One,
+            fine: true,
+            sheet: 0,
+            seen: None,
+            trouble: String::new(),
+            shown: None,
+            rx: None,
+        };
+        s.printer_changed();
+        s
+    }
+
+    fn printer_changed(&mut self) {
+        let Some(p) = self.printers.get(self.at) else { return };
+        self.sizes = print::sizes(p);
+        self.adopt(print::settings(p, None, false));
+        self.layout.turn = Turn::Auto;
+    }
+
+    fn adopt(&mut self, s: Option<print::Settings>) {
+        self.paper = s.as_ref().map_or(0, |s| s.paper());
+        self.settings = s;
+        self.changes += 1;
+    }
+
+    /// Start a new preview if something changed, one at a time.
+    fn preview(&mut self, ctx: &egui::Context, bytes: &Bytes, side: &[usize]) {
+        if let Some(r) = self.rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.rx = None;
+            match r {
+                Ok(p) => {
+                    let img = egui::ColorImage::from_rgb([p.w, p.h], &p.px);
+                    self.seen = Some((ctx.load_texture("sheet", img, egui::TextureOptions::LINEAR), p.mm, p.scale));
+                    self.trouble.clear();
+                }
+                Err(e) => (self.seen, self.trouble) = (None, e),
+            }
+        }
+        let want = Shown { printer: self.at, changes: self.changes, side: side.to_vec(), layout: self.layout };
+        if self.rx.is_some() || self.shown.as_ref() == Some(&want) {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (bytes, printer, settings, ctx) = (bytes.clone(), self.printers[self.at].clone(), self.settings.clone(), ctx.clone());
+        let (side, layout) = (want.side.clone(), want.layout);
+        std::thread::spawn(move || {
+            let r = catch_unwind(|| print::preview(&bytes, &printer, settings.as_ref(), &side, &layout)).unwrap_or_else(|_| Err("This page could not be drawn.".into()));
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+        (self.shown, self.rx) = (Some(want), Some(rx));
+    }
+
+    /// Paper, orientation and size.
+    fn choices(&mut self, ui: &mut egui::Ui) {
+        egui::Grid::new("print").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+            label(ui, "Copies");
+            ui.add(egui::DragValue::new(&mut self.copies).range(1..=99));
+            ui.end_row();
+            label(ui, "Paper size");
+            let mut paper = self.paper;
+            let name = self.sizes.iter().find(|s| s.id == paper).map_or("Set by the printer", |s| &s.name);
+            ui.add_enabled_ui(!self.sizes.is_empty(), |ui| {
+                egui::ComboBox::from_id_salt("paper").width(250.0).truncate().selected_text(name).show_ui(ui, |ui| {
+                    for s in &self.sizes {
+                        ui.selectable_value(&mut paper, s.id, &s.name);
+                    }
+                });
+            });
+            if paper != self.paper && let Some(s) = &self.settings {
+                let new = s.with(&self.printers[self.at], Some(paper), None);
+                self.adopt(Some(new));
+            }
+            ui.end_row();
+            label(ui, "Orientation");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.layout.turn, Turn::Auto, "Auto").on_hover_text("Turns the paper so the pages come out largest");
+                ui.selectable_value(&mut self.layout.turn, Turn::Portrait, "Portrait");
+                ui.selectable_value(&mut self.layout.turn, Turn::Landscape, "Landscape");
+            });
+            ui.end_row();
+            label(ui, "Pages per sheet");
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for n in [1, 2, 4, 6, 9, 16] {
+                    if ui.selectable_label(!self.custom && self.layout.per_side() == n, n.to_string()).clicked() {
+                        (self.layout, self.custom, self.sheet) = (self.layout.sheet_of(n), false, 0);
+                    }
+                }
+                if ui.selectable_label(self.custom, "Custom").clicked() {
+                    (self.custom, self.layout.swap, self.sheet) = (true, false, 0);
+                }
+            });
+            ui.end_row();
+            if self.custom {
+                ui.label("");
+                ui.horizontal(|ui| {
+                    let a = ui.add(egui::DragValue::new(&mut self.layout.cols).range(1..=10));
+                    ui.label("across by");
+                    let b = ui.add(egui::DragValue::new(&mut self.layout.rows).range(1..=10));
+                    ui.label("down");
+                    if a.changed() || b.changed() { self.sheet = 0; }
+                });
+                ui.end_row();
+            }
+            if self.layout.per_side() == 1 {
+                label(ui, "Scale");
+                ui.horizontal(|ui| {
+                    let s = &mut self.layout.scale;
+                    ui.selectable_value(s, Scale::Fit, "Fit").on_hover_text("As large as the paper allows");
+                    ui.selectable_value(s, Scale::Actual, "Actual size");
+                    ui.selectable_value(s, Scale::Shrink, "Shrink").on_hover_text("Actual size, but pages too large for the paper are made smaller");
+                    if ui.selectable_label(matches!(s, Scale::Percent(_)), "Custom").clicked() { *s = Scale::Percent(self.percent); }
+                    if let Scale::Percent(p) = s {
+                        ui.add(egui::DragValue::new(p).range(10.0..=400.0).speed(1.0).max_decimals(0).suffix("%"));
+                        self.percent = *p;
+                    }
+                });
+                ui.end_row();
+            } else {
+                label(ui, "Page order");
+                let o = &mut self.layout.order;
+                let names = [(Order::Across, "Across, then down"), (Order::AcrossBack, "Across from the right"), (Order::Down, "Down, then across"), (Order::DownBack, "Down from the right")];
+                egui::ComboBox::from_id_salt("order").width(180.0).selected_text(names.iter().find(|n| n.0 == *o).unwrap().1).show_ui(ui, |ui| {
+                    for (v, n) in names { ui.selectable_value(o, v, n); }
+                });
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut self.layout.border, "Border around each page");
+                ui.end_row();
+            }
+            label(ui, "Paper sides");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.sides, Sides::One, "One side");
+                ui.selectable_value(&mut self.sides, Sides::ByHand, "Both sides by hand").on_hover_text("Prints the fronts, then waits while you turn the stack over");
+            });
+            ui.end_row();
+            label(ui, "Quality");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.fine, true, "Fine").on_hover_text("Up to 600 dpi");
+                ui.selectable_value(&mut self.fine, false, "Fast").on_hover_text("Up to 300 dpi");
+            });
+            ui.end_row();
+        });
+    }
+
+    fn picture(&mut self, ui: &mut egui::Ui, count: usize) {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(260.0, 300.0), egui::Sense::hover());
+        ui.painter().rect_filled(r, 8.0, if ui.visuals().dark_mode { egui::Color32::from_gray(16) } else { egui::Color32::from_gray(236) });
+        let small = egui::FontId::proportional(12.0);
+        if let Some((t, _, _)) = &self.seen {
+            let s = t.resolution_vec2();
+            let s = s * ((r.width() - 24.0) / s.x).min((r.height() - 24.0) / s.y);
+            let sheet = egui::Rect::from_center_size(r.center(), s);
+            ui.painter().rect_filled(sheet.translate(egui::vec2(1.5, 2.0)), 0.0, egui::Color32::from_black_alpha(40));
+            ui.painter().image(t.id(), sheet, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+        } else {
+            let text = if self.trouble.is_empty() { "Drawing the preview…" } else { &self.trouble };
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, text, small, ui.visuals().weak_text_color());
+        }
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(self.sheet > 0, |ui| if icons::button(ui, icons::UP, "Previous sheet", "", false).clicked() { self.sheet -= 1; });
+            ui.add_enabled_ui(self.sheet + 1 < count, |ui| if icons::button(ui, icons::DOWN, "Next sheet", "", false).clicked() { self.sheet += 1; });
+            ui.label(format!("Side {} of {count}", self.sheet + 1));
+        });
+        if let Some((_, mm, k)) = &self.seen {
+            ui.label(RichText::new(format!("Paper {:.0} × {:.0} mm, pages at {:.0}%", mm.0, mm.1, k * 100.0)).weak());
+        }
+    }
 }
 
 pub enum Dialog {
-    Print(PrintUi),
+    Print(Box<PrintUi>),
     /// Waiting for the stack to be turned over. Holds the job for the backs.
     Turn(print::Job, bool),
     Ocr { languages: Vec<(String, String)>, at: usize, skip: bool },
@@ -78,9 +285,8 @@ impl Folio {
     }
 
     pub fn open_print(&mut self) {
-        let (printers, at) = print::printers();
         self.pick = Pick::default();
-        self.dialog = Some(Dialog::Print(PrintUi { printers, at, settings: None, copies: 1, per_side: 1, sides: Sides::One, actual: false, fine: true }));
+        self.dialog = Some(Dialog::Print(Box::new(PrintUi::new())));
     }
 
     pub fn open_ocr(&mut self) {
@@ -88,9 +294,9 @@ impl Folio {
         self.dialog = Some(Dialog::Ocr { languages: ocr::languages(), at: 0, skip: true });
     }
 
-    pub fn open_convert(&mut self) {
+    pub fn open_convert(&mut self, to: To) {
         self.pick = Pick::default();
-        self.dialog = Some(Dialog::Convert { to: To::Word, dpi: 150.0 });
+        self.dialog = Some(Dialog::Convert { to, dpi: 150.0 });
     }
 
     pub fn import(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
@@ -206,66 +412,57 @@ impl Folio {
         let Some(bytes) = self.bytes.clone() else { return };
         let title = self.path.as_ref().and_then(|p| p.file_name()).map_or("Folio document".into(), |n| n.to_string_lossy().into_owned());
         let r = egui::Modal::new(egui::Id::unique("dialog")).frame(card(ctx)).show(ctx, |ui| {
-            ui.set_width(430.0);
+            ui.set_width(if matches!(dialog, Dialog::Print(_)) { 720.0 } else { 430.0 });
             ui.spacing_mut().item_spacing.y = 8.0;
+            let fill = if ui.visuals().dark_mode { egui::Color32::from_gray(52) } else { egui::Color32::from_gray(232) };
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = fill;
             let (mut ready, mut verb) = (true, "Print");
             match &mut dialog {
                 Dialog::Print(o) => {
                     ui.heading("Print");
-                    if o.printers.is_empty() {
-                        ui.label("Windows has no printers set up.");
-                        ready = false;
-                    } else {
-                        ui.horizontal(|ui| {
-                            let before = o.at;
-                            egui::ComboBox::from_id_salt("printer").width(260.0).selected_text(&o.printers[o.at]).show_ui(ui, |ui| {
-                                for (i, p) in o.printers.iter().enumerate() {
-                                    ui.selectable_value(&mut o.at, i, p);
+                    // The settings scroll in a low window, and the buttons below stay in view.
+                    let height = (ctx.content_rect().height() - 170.0).max(160.0);
+                    let mut pages = Err(String::new());
+                    egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(430.0);
+                                if o.printers.is_empty() {
+                                    ui.label("Windows has no printers set up.");
+                                    ready = false;
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        let before = o.at;
+                                        egui::ComboBox::from_id_salt("printer").width(290.0).truncate().selected_text(&o.printers[o.at]).show_ui(ui, |ui| {
+                                            for (i, p) in o.printers.iter().enumerate() {
+                                                ui.selectable_value(&mut o.at, i, p);
+                                            }
+                                        });
+                                        if o.at != before {
+                                            o.printer_changed();
+                                        }
+                                        if ui.button("Properties…").on_hover_text("Opens the printer's own settings, such as the tray").clicked()
+                                            && let Some(s) = print::settings(&o.printers[o.at], o.settings.as_ref(), true) {
+                                            if o.settings.as_ref().is_some_and(|b| b.landscape() != s.landscape()) {
+                                                o.layout.turn = if s.landscape() { Turn::Landscape } else { Turn::Portrait };
+                                            }
+                                            o.adopt(Some(s));
+                                        }
+                                    });
                                 }
+                                pages = self.choose_pages(ui, true);
+                                ui.separator();
+                                o.choices(ui);
                             });
-                            if o.at != before {
-                                o.settings = None;
-                            }
-                            if ui.button("Paper and tray…").on_hover_text("Opens the printer's own settings").clicked() {
-                                if let Some(s) = print::settings(&o.printers[o.at], o.settings.as_ref(), true) {
-                                    o.settings = Some(s);
-                                }
-                            }
-                        });
-                    }
-                    let pages = self.choose_pages(ui, true);
-                    ui.separator();
-                    egui::Grid::new("print").num_columns(2).spacing([18.0, 8.0]).show(ui, |ui| {
-                        ui.label("Copies");
-                        ui.add(egui::DragValue::new(&mut o.copies).range(1..=99));
-                        ui.end_row();
-                        ui.label("Pages per side");
-                        ui.horizontal(|ui| {
-                            for n in [1, 2, 4] {
-                                ui.selectable_value(&mut o.per_side, n, n.to_string());
+                            if ready && let Ok(v) = &pages {
+                                ui.vertical(|ui| {
+                                    let all = print::sides(v, o.layout.per_side(), 1);
+                                    o.sheet = o.sheet.min(all.len() - 1);
+                                    o.preview(ctx, &bytes, &all[o.sheet]);
+                                    o.picture(ui, all.len());
+                                });
                             }
                         });
-                        ui.end_row();
-                        ui.label("Paper sides");
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut o.sides, Sides::One, "One side");
-                            ui.selectable_value(&mut o.sides, Sides::ByHand, "Both sides by hand").on_hover_text("Prints the fronts, then waits while you turn the stack over");
-                        });
-                        ui.end_row();
-                        ui.label("Size");
-                        ui.add_enabled_ui(o.per_side == 1, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.selectable_value(&mut o.actual, false, "Fit to paper");
-                                ui.selectable_value(&mut o.actual, true, "Actual size");
-                            })
-                        });
-                        ui.end_row();
-                        ui.label("Quality");
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut o.fine, true, "Fine").on_hover_text("Up to 600 dpi");
-                            ui.selectable_value(&mut o.fine, false, "Fast").on_hover_text("Up to 300 dpi");
-                        });
-                        ui.end_row();
                     });
                     match pages {
                         Err(e) => {
@@ -273,16 +470,15 @@ impl Folio {
                             ready = false;
                         }
                         Ok(v) if ready => {
-                            let one = print::sides(&v, o.per_side, 1);
+                            let one = print::sides(&v, o.layout.per_side(), 1);
                             let sheets = o.copies * if o.sides == Sides::ByHand { one.len().div_ceil(2) } else { one.len() };
                             ui.label(RichText::new(format!("{} page{} on {sheets} sheet{} of paper", v.len(), s(v.len()), s(sheets))).weak());
                             let mut job = print::Job {
                                 printer: o.printers[o.at].clone(),
                                 settings: o.settings.clone(),
                                 name: title.clone(),
-                                sides: print::sides(&v, o.per_side, o.copies),
-                                per_side: o.per_side,
-                                actual_size: o.actual,
+                                sides: print::sides(&v, o.layout.per_side(), o.copies),
+                                layout: o.layout,
                                 max_dpi: if o.fine { 600.0 } else { 300.0 },
                                 output: None,
                             };
@@ -450,6 +646,12 @@ pub fn document(bytes: &Bytes, pages: &[usize], to: To, done: &AtomicUsize, canc
         return Err("These pages hold no text. If they are scans, run OCR first.".into());
     }
     Ok(if to == To::Word { word::docx(sheets) } else { convert::text(&all) })
+}
+
+/// The name of a setting, level with the choices beside it.
+fn label(ui: &mut egui::Ui, s: &str) {
+    ui.spacing_mut().interact_size.y = 25.0;
+    ui.horizontal(|ui| ui.label(s));
 }
 
 /// The panel behind every dialog.

@@ -200,6 +200,7 @@ impl Folio {
         let Some((_, i)) = &self.signature else { return };
         let ratio = i.height() as f32 / i.width() as f32;
         let page = field.map_or(self.cur, |f| f.0);
+        self.straighten(page, field.map_or(0.0, |f| f.1[1]));
         let [pw, ph] = self.pages[page].0;
         let r = match field {
             Some((_, f)) => {
@@ -270,7 +271,10 @@ impl Folio {
                 let area = Some((p, crate::links::on_screen(f.r, self.pages[p].1)));
                 if self.signature.is_some() { self.place(area) } else { self.making = Some(Making { field: area, ..Default::default() }) }
             }
-            _ => self.filling = Some(Filling { page: p, text: f.value.replace("\r\n", "\n").replace('\r', "\n"), field: f, focus: true }),
+            _ => {
+                self.straighten(p, crate::links::on_screen(f.r, self.pages[p].1)[1]);
+                self.filling = Some(Filling { page: p, text: f.value.replace("\r\n", "\n").replace('\r', "\n"), field: f, focus: true });
+            }
         }
     }
 
@@ -293,10 +297,11 @@ impl Folio {
     }
 
     /// Color the fields lightly, and show the one being filled in.
-    pub fn show_fields(&mut self, ui: &mut egui::Ui, p: usize, page: Rect, z: f32) {
+    pub fn show_fields(&mut self, ui: &mut egui::Ui, p: usize, spot: crate::Spot) {
+        let (page, z) = (spot.r, spot.z);
         if self.tool != Tool::Select { return; }
         let tf = self.pages[p].1;
-        let to = |r: [f32; 4]| { let q = crate::links::on_screen(r, tf); Rect::from_min_max(page.min + vec2(q[0], q[1]) * z, page.min + vec2(q[2], q[3]) * z) };
+        let to = |r: [f32; 4]| spot.rect(crate::links::on_screen(r, tf));
         let paint = ui.painter().with_clip_rect(ui.clip_rect().intersect(page));
         for f in self.nav.fields.get(&p).filter(|_| self.nav_ver == self.ver).into_iter().flatten() {
             paint.rect_filled(to(f.r), 1.0, ACCENT.gamma_multiply(0.10));

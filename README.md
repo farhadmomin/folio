@@ -27,7 +27,7 @@ Compared with Acrobat, Foxit, PDF-XChange, SumatraPDF and Okular in December 202
 product pages and reviews. Rows about links, bookmarks, passwords for opening files, and annotations come from
 general knowledge.
 
-| Need | Feature | Folio 0.1 |
+| Need | Feature | Folio 0.3 |
 |---|---|---|
 | Essential | Continuous scroll, zoom, fit width, go to page | Yes |
 | Essential | Page thumbnails | Yes |
@@ -36,7 +36,9 @@ general knowledge.
 | Essential | Save, save as, undo, redo, unsaved-changes prompt | Yes |
 | Essential | Highlight, pen, box, typed text | Yes, as standard PDF annotations |
 | Essential | Rotate, delete, reorder, insert and extract pages | Yes |
-| Essential | Print, with page subsets | Yes |
+| Essential | Print: page subsets, paper size, orientation, scaling, several pages per sheet, preview | Yes |
+| Expected | Turn pages while reading, without changing the file | Yes |
+| Advanced | Booklet and poster printing (Acrobat) | Not yet |
 | Expected | OCR for scanned pages | Yes |
 | Expected | Convert to Word, text, PNG, JPEG, or a PDF of chosen pages | Yes |
 | Expected | Make a PDF from pictures or a Word file | Yes |
@@ -58,14 +60,29 @@ general knowledge.
 Suggested order for what comes next: moving and
 deleting annotations, passwords, tabs, watermark and page numbers, compare.
 
+## The window
+
+The layout follows today's Acrobat, with Folio's own icons and colors.
+
+- **Top:** the menu (three lines) with files, windows and updates, then **All tools**, **Edit**, **Convert** and
+  **Sign**. Undo, redo, save, print and find are on the right.
+- **Left:** the tools panel. Choose a tool to see its parts, and use the arrow to return. Click the open heading on
+  top, or the cross, to close the panel. The small bar beside the page holds the tools used most.
+- **Right:** page thumbnails and contents on top. Below are the page number, previous and next, turn page, fit and
+  zoom. Click the percentage for fixed sizes.
+
+**Turn page** (Ctrl+R) turns the page you are reading and leaves the file alone. Right-click it, or use the menu, for the
+other direction and for all pages. The turn is forgotten when the PDF is closed, and a page turns back when you type
+on it. **Organize pages > Rotate** changes the file.
+
 ## Links and contents
 
 With the Select tool, point at a link to see where it goes, then click it. Links to a place in the PDF jump there;
 web and mail addresses open in your usual program. Folio does not open links that start programs, open other files
 or run scripts, and says so. Addresses that are only printed as text are not links.
 
-If the PDF has bookmarks, a **Contents** tab appears above the thumbnails. The current section is green, and the
-arrows fold and unfold. **Back** at the bottom, or Alt+Left, returns to where you were.
+If the PDF has bookmarks, the **Contents** button at the top right shows them. The current section is green, and the
+arrows fold and unfold. The **Back** arrow beside the page, or Alt+Left, returns to where you were.
 
 ## Forms and signature
 
@@ -73,7 +90,7 @@ Fields you can fill in are tinted green. With the Select tool, click a text box 
 button to set it, and click a list to choose. Tab goes to the next text box or list, Shift+Tab to the one before,
 Enter finishes a one-line box, and Esc leaves it unchanged.
 
-**Sign** in the bottom bar makes a signature: draw it, or use a photo or scan of it, and Folio removes the paper.
+**Sign** beside the page makes a signature: draw it, or use a photo or scan of it, and Folio removes the paper.
 Then drag it into place, drag the green dot to resize it, and press **Place here** or Enter. Clicking an empty
 signature field puts it there. The signature is remembered only until you close Folio.
 
@@ -86,7 +103,7 @@ signature field puts it there. The signature is remembered only until you close 
 
 ## Editing text
 
-Choose **Edit text** (E) and click a line. Type, then press Enter. The bar at the bottom sets size and color or
+Choose **Edit** (E) and click a line. Type, then press Enter. The bar at the bottom sets size and color or
 deletes the line, and dragging a line moves it. Words you do not touch keep their own font, size and color.
 
 - One line at a time: a longer line is not wrapped onto the next.
@@ -125,10 +142,16 @@ wait until the marks are removed or cleared, and the first save asks for a new n
 All three share the same page choices: all pages, the current page, or a range such as `1-5, 8, 11-`,
 then odd only or even only.
 
-**Print** adds reverse order, copies, 1, 2 or 4 pages per side, fit to paper or actual size, and quality.
+**Print** shows a preview of each sheet and has these choices:
+
+- **Paper size:** every paper the printer offers, with the common ones first.
+- **Orientation:** auto, portrait or landscape. Auto turns the paper so the pages come out largest.
+- **Scale:** fit, actual size, shrink only pages that are too large, or 10 to 400 percent.
+- **Pages per sheet:** 1, 2, 4, 6, 9, 16, or your own rows and columns, with the page order and a border.
+- Copies, reverse order and quality. **Properties** opens the printer's own settings, such as the tray.
+
 "Both sides by hand" is for printers that print one side at a time: it prints the fronts, waits while you
 turn the stack over, then prints the backs. Try it with 4 pages first to learn which way your stack goes.
-"Paper and tray" opens the printer's own settings.
 
 **OCR** uses the recognition built into Windows, so nothing leaves the PC. It adds invisible text over the
 scan, and follows pages that were scanned slightly crooked. Languages come from Windows settings. Text is
@@ -154,6 +177,7 @@ unknown publisher.
 | Ctrl+P | Print |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
 | Ctrl+F, Enter | Find, next match |
+| Ctrl+R, Ctrl+Shift+R | Turn this page right or left while reading |
 | Ctrl+wheel, Ctrl+plus, Ctrl+minus, Ctrl+0 | Zoom, fit width |
 | Page Up, Page Down, Home, End | Move between pages |
 | Alt+Left | Back, after a link or bookmark |
@@ -162,7 +186,8 @@ unknown publisher.
 
 ## How it works
 
-- `src/main.rs`: window and tools, using egui, drawn with DirectX 12.
+- `src/main.rs`: the document and the page view, using egui, drawn with DirectX 12.
+- `src/ui.rs`: the bars and panels around the page. `src/icons.rs`: the icons, drawn as lines.
 - `src/engine.rs`: background page drawing and text positions, using hayro.
 - `src/edit.rs`: changes to the PDF, using lopdf.
 - `src/retype.rs`: changes text already in a page.

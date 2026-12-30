@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Printing::*;
-use windows::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
+use windows::Win32::Storage::Xps::{AbortDoc, DC_PAPERNAMES, DC_PAPERS, DC_PAPERSIZE, DeviceCapabilitiesW, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
 use windows::core::{PCWSTR, PWSTR, w};
 
 const DM_OUT: u32 = 2;
@@ -72,6 +72,167 @@ pub fn settings(printer: &str, current: Option<&Settings>, ask: bool) -> Option<
     }
 }
 
+impl Settings {
+    fn mode(&self) -> &DEVMODEW {
+        // The driver filled at least this structure, and u64 storage keeps it aligned.
+        unsafe { &*self.0.as_ptr().cast() }
+    }
+
+    /// The driver's number for the paper in use.
+    pub fn paper(&self) -> i16 {
+        unsafe { self.mode().Anonymous1.Anonymous1.dmPaperSize }
+    }
+
+    pub fn landscape(&self) -> bool {
+        unsafe { self.mode().Anonymous1.Anonymous1.dmOrientation == 2 }
+    }
+
+    /// The same settings with another paper or orientation, checked by the driver.
+    pub fn with(&self, printer: &str, paper: Option<i16>, landscape: Option<bool>) -> Settings {
+        let mut new = self.clone();
+        unsafe {
+            let m = &mut *new.0.as_mut_ptr().cast::<DEVMODEW>();
+            if let Some(p) = paper {
+                m.Anonymous1.Anonymous1.dmPaperSize = p;
+                // A name or measured size left from before would win over the number.
+                m.dmFields.0 = m.dmFields.0 & !(DM_PAPERLENGTH.0 | DM_PAPERWIDTH.0 | DM_FORMNAME.0) | DM_PAPERSIZE.0;
+            }
+            if let Some(l) = landscape {
+                m.Anonymous1.Anonymous1.dmOrientation = if l { 2 } else { 1 };
+                m.dmFields.0 |= DM_ORIENTATION.0;
+            }
+        }
+        settings(printer, Some(&new), false).unwrap_or(new)
+    }
+}
+
+/// A paper the printer knows.
+#[derive(Clone, Debug)]
+pub struct Size {
+    pub id: i16,
+    pub name: String,
+}
+
+/// The papers of a printer, with the common ones first.
+pub fn sizes(printer: &str) -> Vec<Size> {
+    let name = wide(printer);
+    let name = PCWSTR(name.as_ptr());
+    let ask = |what, out: Option<PWSTR>| unsafe { DeviceCapabilitiesW(name, PCWSTR::null(), what, out, None) }.max(0) as usize;
+    let n = ask(DC_PAPERS, None).min(ask(DC_PAPERNAMES, None)).min(ask(DC_PAPERSIZE, None));
+    // Room to spare, in case the driver adds a paper between the calls.
+    let (mut ids, mut names, mut mm) = (vec![0u16; n + 64], vec![0u16; (n + 64) * 64], vec![[0i32; 2]; n + 64]);
+    let n = n.min(ask(DC_PAPERS, Some(PWSTR(ids.as_mut_ptr()))));
+    let n = n.min(ask(DC_PAPERNAMES, Some(PWSTR(names.as_mut_ptr()))));
+    let n = n.min(ask(DC_PAPERSIZE, Some(PWSTR(mm.as_mut_ptr().cast()))));
+    let mut out: Vec<Size> = (0..n)
+        .map(|i| {
+            let s = &names[i * 64..(i + 1) * 64];
+            let s = String::from_utf16_lossy(&s[..s.iter().position(|c| *c == 0).unwrap_or(64)]);
+            // Sizes come in tenths of a millimeter.
+            let [w, h] = mm[i].map(|v| (v as f32 / 10.0).round());
+            Size { id: ids[i] as i16, name: if w > 0.0 && h > 0.0 { format!("{}  ({w} × {h} mm)", s.trim()) } else { s.trim().into() } }
+        })
+        .filter(|s| !s.name.is_empty())
+        .collect();
+    // A4, A3, A5, Letter, Legal, Tabloid, B5, B4.
+    let common = [9, 8, 11, 1, 5, 3, 13, 12];
+    out.sort_by_key(|s| common.iter().position(|c| *c == s.id).unwrap_or(common.len()));
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Scale {
+    /// As large as the printable area allows.
+    Fit,
+    Actual,
+    /// Actual size, but pages too large for the paper are made smaller.
+    Shrink,
+    Percent(f32),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Turn {
+    /// Whichever way gives the largest pages.
+    Auto,
+    Portrait,
+    Landscape,
+}
+
+/// How pages follow each other on a sheet.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Order {
+    Across,
+    AcrossBack,
+    Down,
+    DownBack,
+}
+
+/// How pages are put on paper.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Layout {
+    pub cols: usize,
+    pub rows: usize,
+    /// Rows and columns may change places if that makes the pages larger.
+    pub swap: bool,
+    pub scale: Scale,
+    pub turn: Turn,
+    pub order: Order,
+    pub border: bool,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self { cols: 1, rows: 1, swap: true, scale: Scale::Fit, turn: Turn::Auto, order: Order::Across, border: false }
+    }
+}
+
+impl Layout {
+    pub fn per_side(&self) -> usize {
+        self.cols * self.rows
+    }
+
+    /// Pages per sheet as one number: 1, 2, 4, 6, 9 or 16.
+    pub fn sheet_of(self, n: usize) -> Self {
+        let rows = (1..=n).filter(|r| n % r == 0 && r * r <= n).max().unwrap_or(1);
+        Self { cols: n / rows, rows, swap: true, ..self }
+    }
+
+    /// Columns, rows and whether the sheet lies on its side, for pages like this one.
+    pub fn arrange(&self, page: (f32, f32), paper: (f32, f32)) -> (usize, usize, bool) {
+        let (short, long) = (paper.0.min(paper.1), paper.0.max(paper.1));
+        let mut best = (0.0, (self.cols, self.rows, false));
+        // The way the page itself lies is tried first, so it wins a draw.
+        let own = page.0 > page.1;
+        for land in [own, !own] {
+            if (self.turn == Turn::Portrait && land) || (self.turn == Turn::Landscape && !land) {
+                continue;
+            }
+            let (w, h) = if land { (long, short) } else { (short, long) };
+            let size = |(c, r): (usize, usize)| (w / c as f32 / page.0).min(h / r as f32 / page.1);
+            let (few, many) = (self.cols.min(self.rows), self.cols.max(self.rows));
+            let mut grid = if !self.swap { (self.cols, self.rows) } else if land { (many, few) } else { (few, many) };
+            // More pages along the long edge is what people expect, unless the other way is clearly larger.
+            if self.swap && size((grid.1, grid.0)) > size(grid) * 1.1 {
+                grid = (grid.1, grid.0);
+            }
+            if size(grid) > best.0 * 1.001 {
+                best = (size(grid), (grid.0, grid.1, land));
+            }
+        }
+        best.1
+    }
+
+    /// Column and row of the page at this position.
+    fn cell(&self, i: usize, cols: usize, rows: usize) -> (usize, usize) {
+        match self.order {
+            Order::Across => (i % cols, i / cols),
+            Order::AcrossBack => (cols - 1 - i % cols, i / cols),
+            Order::Down => (i / rows, i % rows),
+            Order::DownBack => (cols - 1 - i / rows, i % rows),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Job {
     pub printer: String,
@@ -79,8 +240,7 @@ pub struct Job {
     pub name: String,
     /// Pages on each printed side. An empty side is fed through blank.
     pub sides: Vec<Vec<usize>>,
-    pub per_side: usize,
-    pub actual_size: bool,
+    pub layout: Layout,
     pub max_dpi: f32,
     /// Write to this file instead of the printer's own port. Used by the tests.
     pub output: Option<PathBuf>,
@@ -108,68 +268,152 @@ pub fn by_hand(sides: &[Vec<usize>], copies: usize, reverse_backs: bool) -> (Vec
     (fronts, backs)
 }
 
+#[derive(Clone, Copy, Debug)]
 pub struct Paper {
     /// Printable area in canvas pixels.
     pub w: usize,
     pub h: usize,
     pub dpi: f32,
-    /// Shift from the printable area's middle to the paper's middle.
-    pub shift: (f32, f32),
+    /// The whole sheet, and where the printable area starts on it.
+    pub full: (f32, f32),
+    pub from: (f32, f32),
 }
 
-/// Draw one printed side as RGB.
-pub fn compose<'a>(pdf: &'a Pdf, cache: &RenderCache<'a>, side: &[usize], per_side: usize, actual: bool, paper: &Paper) -> Vec<u8> {
+impl Paper {
+    /// Shift from the printable area's middle to the paper's middle.
+    fn shift(&self) -> (f32, f32) {
+        (self.full.0 / 2.0 - self.from.0 - self.w as f32 / 2.0, self.full.1 / 2.0 - self.from.1 - self.h as f32 / 2.0)
+    }
+}
+
+/// One side as it is read, before it is turned to suit the printer.
+struct Side {
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
+    turned: bool,
+    /// Size of the first page compared with the PDF.
+    scale: f32,
+}
+
+/// The most pixels drawn for one page, so a large plan at full size cannot exhaust memory.
+const MOST: f32 = 80e6;
+
+fn draw<'a>(pdf: &'a Pdf, cache: &RenderCache<'a>, side: &[usize], layout: &Layout, paper: &Paper) -> Side {
     let list: Vec<_> = side.iter().filter_map(|&n| pdf.pages().get(n)).collect();
-    let wide_page = list.first().is_some_and(|p| p.render_dimensions().0 > p.render_dimensions().1);
-    // Two pages share a side best when the sheet is turned against the pages.
-    let landscape = if per_side == 2 { !wide_page } else { wide_page };
-    let turn = !list.is_empty() && landscape != (paper.w > paper.h);
-    let (w, h) = if turn { (paper.h, paper.w) } else { (paper.w, paper.h) };
-    let (cols, rows) = match (per_side, landscape) {
-        (2, true) => (2, 1),
-        (2, false) => (1, 2),
-        (4, _) => (2, 2),
-        _ => (1, 1),
-    };
+    let (mut cols, mut rows, mut turned) = (1, 1, false);
+    if let Some(p) = list.first() {
+        let land;
+        (cols, rows, land) = layout.arrange(p.render_dimensions(), (paper.w as f32, paper.h as f32));
+        turned = land != (paper.w > paper.h);
+    }
+    let (w, h) = if turned { (paper.h, paper.w) } else { (paper.w, paper.h) };
     let mut canvas = vec![255u8; w * h * 3];
     let (cw, ch) = (w as f32 / cols as f32, h as f32 / rows as f32);
-    let pad = if per_side > 1 { paper.dpi * 0.08 } else { 0.0 };
+    let several = layout.per_side() > 1;
+    let pad = if several { paper.dpi * 0.08 } else { 0.0 };
+    let (full, shift) = (paper.dpi / 72.0, paper.shift());
+    let mut first = 1.0;
     for (i, p) in list.iter().enumerate() {
         let (pw, ph) = p.render_dimensions();
-        let whole = actual && per_side == 1;
-        let scale = if whole { paper.dpi / 72.0 } else { ((cw - 2.0 * pad) / pw).min((ch - 2.0 * pad) / ph) };
-        let (sw, sh, px) = engine::raster(p, cache, scale);
-        let shift = match (whole, turn) {
-            (false, _) => (0.0, 0.0),
-            (true, false) => paper.shift,
-            (true, true) => (paper.shift.1, -paper.shift.0),
+        let fit = ((cw - 2.0 * pad) / pw).min((ch - 2.0 * pad) / ph);
+        let scale = match layout.scale {
+            _ if several => fit,
+            Scale::Fit => fit,
+            Scale::Actual => full,
+            Scale::Shrink => fit.min(full),
+            Scale::Percent(p) => full * p / 100.0,
         };
-        let x = ((i % cols) as f32 * cw + (cw - sw as f32) / 2.0 + shift.0).round() as i64;
-        let y = ((i / cols) as f32 * ch + (ch - sh as f32) / 2.0 + shift.1).round() as i64;
-        for sy in 0..sh as i64 {
-            let ty = y + sy;
-            if ty < 0 || ty >= h as i64 {
-                continue;
-            }
-            let (from, to) = ((-x).max(0), (w as i64 - x).min(sw as i64));
+        if i == 0 {
+            first = scale / full;
+        }
+        // Drawn smaller and enlarged if it would be too big.
+        let less = (MOST / (pw * ph * scale * scale)).sqrt().min(1.0).min(60000.0 / (pw.max(ph) * scale));
+        let (rw, rh, px) = engine::raster(p, cache, scale * less);
+        let (sw, sh) = if less < 1.0 { ((pw * scale) as usize, (ph * scale) as usize) } else { (rw, rh) };
+        // Filling the printable area leaves no room to center on the paper instead.
+        let shift = match (several || scale >= fit * 0.999 && scale <= fit * 1.001, turned) {
+            (true, _) => (0.0, 0.0),
+            (false, false) => shift,
+            (false, true) => (shift.1, -shift.0),
+        };
+        let (col, row) = layout.cell(i, cols, rows);
+        let x = (col as f32 * cw + (cw - sw as f32) / 2.0 + shift.0).round() as i64;
+        let y = (row as f32 * ch + (ch - sh as f32) / 2.0 + shift.1).round() as i64;
+        let (from, to) = ((-x).max(0), (w as i64 - x).min(sw as i64));
+        for sy in (-y).max(0)..(h as i64 - y).min(sh as i64) {
+            let line = (sy as usize * rh / sh).min(rh - 1) * rw;
             for sx in from..to {
-                let s = (sy as usize * sw + sx as usize) * 4;
-                let d = (ty as usize * w + (x + sx) as usize) * 3;
+                let s = (line + if less < 1.0 { (sx as usize * rw / sw).min(rw - 1) } else { sx as usize }) * 4;
+                let d = ((y + sy) as usize * w + (x + sx) as usize) * 3;
                 canvas[d..d + 3].copy_from_slice(&px[s..s + 3]);
             }
         }
+        if layout.border && several {
+            let t = (paper.dpi / 150.0).round().max(1.0) as i64;
+            let mut fill = |x0: i64, y0: i64, x1: i64, y1: i64| {
+                for y in y0.max(0)..y1.min(h as i64) {
+                    for x in x0.max(0)..x1.min(w as i64) {
+                        let d = (y as usize * w + x as usize) * 3;
+                        canvas[d..d + 3].fill(90);
+                    }
+                }
+            };
+            let (x1, y1) = (x + sw as i64, y + sh as i64);
+            fill(x - t, y - t, x1 + t, y);
+            fill(x - t, y1, x1 + t, y1 + t);
+            fill(x - t, y, x, y1);
+            fill(x1, y, x1 + t, y1);
+        }
     }
-    if !turn {
-        return canvas;
+    Side { w, h, px: canvas, turned, scale: first }
+}
+
+/// Draw one printed side as RGB, the way the printer takes it.
+pub fn compose<'a>(pdf: &'a Pdf, cache: &RenderCache<'a>, side: &[usize], layout: &Layout, paper: &Paper) -> Vec<u8> {
+    let s = draw(pdf, cache, side, layout, paper);
+    if !s.turned {
+        return s.px;
     }
-    let mut out = vec![255u8; canvas.len()];
-    for y in 0..h {
-        for x in 0..w {
-            let (s, d) = ((y * w + x) * 3, (x * paper.w + (paper.w - 1 - y)) * 3);
-            out[d..d + 3].copy_from_slice(&canvas[s..s + 3]);
+    let mut out = vec![255u8; s.px.len()];
+    for y in 0..s.h {
+        for x in 0..s.w {
+            let (from, to) = ((y * s.w + x) * 3, (x * paper.w + (paper.w - 1 - y)) * 3);
+            out[to..to + 3].copy_from_slice(&s.px[from..from + 3]);
         }
     }
     out
+}
+
+/// A small picture of a sheet as it will be printed.
+pub struct Preview {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u8>,
+    pub mm: (f32, f32),
+    pub scale: f32,
+}
+
+pub fn preview(bytes: &Arc<Vec<u8>>, printer: &str, settings: Option<&Settings>, side: &[usize], layout: &Layout) -> Result<Preview, String> {
+    let pdf = engine::open(bytes)?;
+    let name = wide(printer);
+    let paper = unsafe {
+        let mode = settings.map(|s| s.0.as_ptr().cast::<DEVMODEW>());
+        let dc = Dc(CreateICW(w!("WINSPOOL"), PCWSTR(name.as_ptr()), PCWSTR::null(), mode));
+        let long = GetDeviceCaps(Some(dc.0), PHYSICALWIDTH).max(GetDeviceCaps(Some(dc.0), PHYSICALHEIGHT)).max(1);
+        let inches = long as f32 / GetDeviceCaps(Some(dc.0), LOGPIXELSX).max(1) as f32;
+        measure(&dc, 640.0 / inches).ok_or("The printer did not report its paper size.")?.0
+    };
+    let s = draw(&pdf, &RenderCache::new(), side, layout, &paper);
+    let ((fw, fh), from) = if s.turned { ((paper.full.1, paper.full.0), (paper.from.1, paper.full.0 - paper.from.0 - paper.w as f32)) } else { (paper.full, paper.from) };
+    let (w, h) = ((fw as usize).max(s.w), (fh as usize).max(s.h));
+    let (x0, y0) = ((from.0.max(0.0) as usize).min(w - s.w), (from.1.max(0.0) as usize).min(h - s.h));
+    let mut px = vec![255u8; w * h * 3];
+    for y in 0..s.h {
+        let d = ((y + y0) * w + x0) * 3;
+        px[d..d + s.w * 3].copy_from_slice(&s.px[y * s.w * 3..(y + 1) * s.w * 3]);
+    }
+    Ok(Preview { w, h, px, mm: (fw / paper.dpi * 25.4, fh / paper.dpi * 25.4), scale: s.scale })
 }
 
 struct Dc(HDC);
@@ -185,6 +429,20 @@ impl Drop for Dc {
 struct Info {
     head: BITMAPINFOHEADER,
     colors: [u32; 256],
+}
+
+/// The paper as the printer reports it, and its printable area in printer dots.
+fn measure(dc: &Dc, max_dpi: f32) -> Option<(Paper, (i32, i32))> {
+    let cap = |i| unsafe { GetDeviceCaps(Some(dc.0), i) };
+    let (dw, dh, dpi) = (cap(HORZRES), cap(VERTRES), cap(LOGPIXELSX) as f32);
+    if dw <= 0 || dh <= 0 || dpi <= 0.0 {
+        return None;
+    }
+    // Large paper is drawn a little coarser, to keep one sheet within memory.
+    let f = (max_dpi / dpi).min(1.0).min((120e6 / (dw as f32 * dh as f32)).sqrt());
+    let at = |a, b| (cap(a) as f32 * f, cap(b) as f32 * f);
+    let paper = Paper { w: (dw as f32 * f) as usize, h: (dh as f32 * f) as usize, dpi: dpi * f, full: at(PHYSICALWIDTH, PHYSICALHEIGHT), from: at(PHYSICALOFFSETX, PHYSICALOFFSETY) };
+    (paper.w > 0 && paper.h > 0).then_some((paper, (dw, dh)))
 }
 
 /// Send an RGB canvas to the printer in bands. Plain black and white pages go as 8-bit gray.
@@ -244,28 +502,27 @@ pub fn run(bytes: &Arc<Vec<u8>>, job: &Job, done: &AtomicUsize, cancel: &AtomicB
     let (printer, title) = (wide(&job.printer), wide(&job.name));
     let output = job.output.as_ref().map(|p| wide(&p.to_string_lossy()));
     unsafe {
-        let mode = job.settings.as_ref().map(|s| s.0.as_ptr().cast::<DEVMODEW>());
+        let mut settings = job.settings.clone();
+        let mode = settings.as_ref().map(|s| s.0.as_ptr().cast::<DEVMODEW>());
         let dc = CreateDCW(w!("WINSPOOL"), PCWSTR(printer.as_ptr()), PCWSTR::null(), mode);
         if dc.is_invalid() {
             return Err(format!("Could not reach the printer \"{}\".", job.printer));
         }
         let dc = Dc(dc);
-        let cap = |i| GetDeviceCaps(Some(dc.0), i);
-        let (dw, dh, dpi) = (cap(HORZRES), cap(VERTRES), cap(LOGPIXELSX) as f32);
-        if dw <= 0 || dh <= 0 || dpi <= 0.0 {
-            return Err("The printer did not report its paper size.".into());
+        let no_paper = "The printer did not report its paper size.";
+        let (mut paper, mut dots) = measure(&dc, job.max_dpi).ok_or(no_paper)?;
+        // If every sheet lies the same way, the printer is told so. Otherwise single sheets are turned here.
+        let mut ways = job.sides.iter().filter_map(|s| pdf.pages().get(*s.first()?)).map(|p| job.layout.arrange(p.render_dimensions(), (paper.w as f32, paper.h as f32)).2);
+        if let Some(land) = ways.next()
+            && ways.all(|l| l == land)
+            && land != (paper.w > paper.h)
+            && let Some(s) = settings.take().or_else(|| self::settings(&job.printer, None, false))
+        {
+            let s = settings.insert(s.with(&job.printer, None, Some(land)));
+            if !ResetDCW(dc.0, s.0.as_ptr().cast()).is_invalid() {
+                (paper, dots) = measure(&dc, job.max_dpi).ok_or(no_paper)?;
+            }
         }
-        let f = (job.max_dpi / dpi).min(1.0);
-        let middle = |whole: i32, offset: i32, area: i32| (whole as f32 / 2.0 - offset as f32 - area as f32 / 2.0) * f;
-        let paper = Paper {
-            w: (dw as f32 * f) as usize,
-            h: (dh as f32 * f) as usize,
-            dpi: dpi * f,
-            shift: (
-                middle(cap(PHYSICALWIDTH), cap(PHYSICALOFFSETX), dw),
-                middle(cap(PHYSICALHEIGHT), cap(PHYSICALOFFSETY), dh),
-            ),
-        };
         let info = DOCINFOW {
             cbSize: size_of::<DOCINFOW>() as i32,
             lpszDocName: PCWSTR(title.as_ptr()),
@@ -281,8 +538,8 @@ pub fn run(bytes: &Arc<Vec<u8>>, job: &Job, done: &AtomicUsize, cancel: &AtomicB
                 AbortDoc(dc.0);
                 return Err("Printing cancelled.".into());
             }
-            let px = compose(&pdf, &cache, side, job.per_side, job.actual_size, &paper);
-            let ok = StartPage(dc.0) > 0 && send(dc.0, &px, paper.w, paper.h, (dw, dh)) && EndPage(dc.0) > 0;
+            let px = compose(&pdf, &cache, side, &job.layout, &paper);
+            let ok = StartPage(dc.0) > 0 && send(dc.0, &px, paper.w, paper.h, dots) && EndPage(dc.0) > 0;
             if !ok {
                 AbortDoc(dc.0);
                 return Err("The printer stopped accepting the job.".into());

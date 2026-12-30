@@ -5,6 +5,7 @@ mod dialogs;
 mod edit;
 mod engine;
 mod forms;
+mod icons;
 mod links;
 mod ocr;
 mod pick;
@@ -13,6 +14,7 @@ mod redact;
 mod retype;
 mod sign;
 mod store;
+mod ui;
 mod uninstall;
 mod update;
 mod word;
@@ -54,6 +56,55 @@ struct Editing {
     focus: bool,
 }
 
+/// Where a page is on the screen, and how it is turned for reading.
+#[derive(Clone, Copy)]
+struct Spot {
+    r: Rect,
+    z: f32,
+    /// Quarter turns to the right.
+    turn: u8,
+    size: [f32; 2],
+}
+
+impl Spot {
+    /// From page points to the screen.
+    fn pos(&self, q: [f32; 2]) -> Pos2 {
+        let [w, h] = self.size;
+        let v = match self.turn {
+            0 => q,
+            1 => [h - q[1], q[0]],
+            2 => [w - q[0], h - q[1]],
+            _ => [q[1], w - q[0]],
+        };
+        self.r.min + Vec2::from(v) * self.z
+    }
+
+    fn rect(&self, q: [f32; 4]) -> Rect {
+        Rect::from_two_pos(self.pos([q[0], q[1]]), self.pos([q[2], q[3]]))
+    }
+
+    /// From the screen to page points.
+    fn at(&self, p: Pos2) -> [f32; 2] {
+        let ([w, h], v) = (self.size, (p - self.r.min) / self.z);
+        match self.turn {
+            0 => [v.x, v.y],
+            1 => [v.y, h - v.x],
+            2 => [w - v.x, h - v.y],
+            _ => [w - v.y, v.x],
+        }
+    }
+
+    fn picture(&self, ui: &egui::Ui, t: egui::TextureId) {
+        let [w, h] = self.size;
+        let mut m = egui::Mesh::with_texture(t);
+        for (q, uv) in [([0.0, 0.0], pos2(0.0, 0.0)), ([w, 0.0], pos2(1.0, 0.0)), ([w, h], pos2(1.0, 1.0)), ([0.0, h], pos2(0.0, 1.0))] {
+            m.vertices.push(egui::epaint::Vertex { pos: self.pos(q), uv, color: Color32::WHITE });
+        }
+        m.indices = vec![0, 1, 2, 0, 2, 3];
+        ui.painter().add(m);
+    }
+}
+
 enum Next {
     Close,
     Open(Vec<PathBuf>),
@@ -74,6 +125,10 @@ struct Folio {
     dirty: bool,
     zoom: f32,
     fit: bool,
+    /// Fit the whole page, not only its width.
+    whole: bool,
+    /// Quarter turns of each page while reading. Never written to the file.
+    turns: Vec<u8>,
     night: bool,
     sidebar: bool,
     cur: usize,
@@ -128,6 +183,10 @@ struct Folio {
     hits: Vec<(usize, usize, usize)>,
     hit: usize,
     msg: String,
+    /// The message on screen, and since when.
+    said: (String, f64),
+    panel: ui::Panel,
+    panel_open: bool,
     next: Option<Next>,
     closing: bool,
     pick: pick::Pick,
@@ -160,8 +219,10 @@ impl Folio {
             dirty: false,
             zoom: 1.0,
             fit: true,
+            whole: false,
+            turns: vec![],
             night: false,
-            sidebar: true,
+            sidebar: false,
             cur: 0,
             goto: None,
             goto_y: 0.0,
@@ -202,6 +263,9 @@ impl Folio {
             hits: vec![],
             hit: 0,
             msg: String::new(),
+            said: Default::default(),
+            panel: ui::Panel::All,
+            panel_open: true,
             next: None,
             closing: false,
             pick: Default::default(),
@@ -248,7 +312,9 @@ impl Folio {
     /// Write down where this PDF is being read. Not on every move, as the file is on disk.
     fn keep_place(&mut self, now: f64, at_once: bool) {
         let Some(p) = self.path.clone().filter(|_| self.remember && self.goto.is_none() && !self.pages.is_empty()) else { return };
-        let at = store::Place { page: self.cur, top: self.top.max(0.0).round(), zoom: (!self.fit).then_some(self.zoom) };
+        // The turn is not kept, so a turned page is reopened at its top.
+        let top = if self.turns[self.cur] == 0 { self.top.max(0.0).round() } else { 0.0 };
+        let at = store::Place { page: self.cur, top, zoom: (!self.fit).then_some(self.zoom) };
         if self.kept == Some(at) { return; }
         if !at_once && now - self.kept_at < 2.0 {
             self.ctx.request_repaint_after(std::time::Duration::from_secs(2));
@@ -308,7 +374,8 @@ impl Folio {
                     self.path = Some(p.to_owned());
                     (self.undo, self.redo, self.dirty) = (vec![], vec![], false);
                     (self.cur, self.goto, self.msg) = (0, Some(0), String::new());
-                    (self.fit, self.kept) = (true, None);
+                    (self.fit, self.whole, self.kept) = (true, false, None);
+                    self.turns.fill(0);
                     if let Some(at) = store::place(&store::folder(), p).filter(|_| self.remember) {
                         let n = at.page.min(self.pages.len() - 1);
                         (self.goto, self.goto_y) = (Some(n), at.top.clamp(0.0, self.pages[n].0[1]));
@@ -329,6 +396,11 @@ impl Folio {
         match engine::page_info(&b) {
             Ok(p) if !p.is_empty() => {
                 self.pages = p;
+                if self.turns.len() != self.pages.len() {
+                    // Pages came or went. Keep the turn only if all pages share it.
+                    let t = self.turns.first().copied().filter(|t| self.turns.iter().all(|u| u == t)).unwrap_or(0);
+                    self.turns = vec![t; self.pages.len()];
+                }
                 self.ver += 1;
                 self.bytes = Some(b.clone());
                 // Reading a large file takes a moment, so it happens beside the window.
@@ -567,8 +639,11 @@ impl Folio {
         match to {
             links::Target::Page(p, spot) if p < self.pages.len() => {
                 self.back.push((self.cur, self.top));
-                let y = spot.map_or(0.0, |s| (self.pages[p].1 * hayro::kurbo::Point::new(s[0] as f64, s[1] as f64)).y as f32);
-                (self.goto, self.goto_y) = (Some(p), y.clamp(0.0, self.pages[p].0[1]));
+                let y = spot.map_or(0.0, |s| {
+                    let q = self.pages[p].1 * hayro::kurbo::Point::new(s[0] as f64, s[1] as f64);
+                    self.spot(p, Pos2::ZERO, 1.0).pos([q.x as f32, q.y as f32]).y
+                });
+                (self.goto, self.goto_y) = (Some(p), y.clamp(0.0, self.size(p)[1]));
             }
             links::Target::Page(..) => self.msg = "This link leads to a page that is not here.".into(),
             links::Target::Web(u) => self.msg = if links::open(&u) { format!("Opened {u}") } else { "The link could not be opened.".into() },
@@ -656,7 +731,10 @@ impl Folio {
     fn start_edit(&mut self, p: usize, at: [f32; 2]) {
         self.msg.clear();
         match self.line_at(p, at) {
-            Some(line) => self.editing = Some(Editing { page: p, text: line.text.clone(), size: line.size, color: line.color, line, focus: true }),
+            Some(line) => {
+                self.straighten(p, line.r[1]);
+                self.editing = Some(Editing { page: p, text: line.text.clone(), size: line.size, color: line.color, line, focus: true });
+            }
             None if self.editable(p).is_empty() && self.msg.is_empty() => self.msg = "This page has no text that can be changed. A scan is a picture: use Cover and Text instead.".into(),
             None => {}
         }
@@ -704,11 +782,13 @@ impl Folio {
         if hit(cs, Key::O) { self.ask_windows(); }
         if hit(c, Key::O) { self.ask_open(); }
         if self.bytes.is_none() { return; }
-        if hit(c, Key::P) { self.commit_text(); if !self.marked() { self.open_print(); } }
+        if hit(c, Key::P) { self.ask_print(); }
         if hit(c, Key::F) { self.find_open = true; }
         if hit(c, Key::Plus) || hit(c, Key::Equals) { self.set_zoom(self.zoom * 1.2); }
         if hit(c, Key::Minus) { self.set_zoom(self.zoom / 1.2); }
-        if hit(c, Key::Num0) { self.fit = true; }
+        if hit(c, Key::Num0) { self.fit_to(false); }
+        if hit(cs, Key::R) { self.turn_view(false, 3); }
+        if hit(c, Key::R) { self.turn_view(false, 1); }
         if hit(Modifiers::NONE, Key::Escape) {
             // The first Escape only leaves the line being changed.
             if self.editing.take().is_some() || self.filling.take().is_some() || self.placing.take().is_some() { return; }
@@ -738,164 +818,45 @@ impl Folio {
         self.goto = Some(self.cur);
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let some = self.bytes.is_some();
-            ui.menu_button("File", |ui| {
-                if ui.button("Open…").on_hover_text("Ctrl+O. Also turns a picture or Word file into a PDF").clicked() { self.ask_open(); }
-                if ui.button("New from pictures…").clicked() {
-                    if let Some(f) = rfd::FileDialog::new().add_filter("Pictures", convert::IMAGES).pick_files() { self.request_open(f); }
-                }
-                if ui.button("New window").on_hover_text("Ctrl+N").clicked() { self.window(None); }
-                if ui.button("Open in new window…").on_hover_text("Ctrl+Shift+O. Choose one or more PDFs, each gets its own window").clicked() { self.ask_windows(); }
-                ui.separator();
-                if ui.checkbox(&mut self.remember, "Reopen where I left off").on_hover_text("Turning this off also deletes the places kept so far").changed() {
-                    store::set_remember(&store::folder(), self.remember);
-                    self.kept = None;
-                }
-                if ui.button("Delete cache").on_hover_text("Forget where each PDF was left. Your PDFs are not touched").clicked() {
-                    let n = store::clear(&store::folder());
-                    // Not written again until the page is moved.
-                    self.msg = format!("Cache deleted: {n} remembered {}.", if n == 1 { "place" } else { "places" });
-                }
-                if ui.button("Check for updates…").clicked() { self.check_update(None); }
-                if !some { return; }
-                ui.separator();
-                if ui.button("Save").on_hover_text("Ctrl+S").clicked() { self.commit_text(); self.save(false); }
-                if ui.button("Save as…").on_hover_text("Ctrl+Shift+S").clicked() { self.commit_text(); self.save(true); }
-            });
-            if !some { return; }
-            ui.menu_button("Page", |ui| {
-                let (n, len) = (self.cur, self.pages.len());
-                ui.label(RichText::new(format!("Page {}", n + 1)).weak());
-                if ui.button("Rotate right").clicked() { self.edit(|d| edit::rotate(d, n, 90)); }
-                if ui.button("Rotate left").clicked() { self.edit(|d| edit::rotate(d, n, -90)); }
-                if ui.add_enabled(n > 0, egui::Button::new("Move up")).clicked() {
-                    self.edit(|d| edit::move_page(d, n, n - 1));
-                    self.goto = Some(n - 1);
-                }
-                if ui.add_enabled(n + 1 < len, egui::Button::new("Move down")).clicked() {
-                    self.edit(|d| edit::move_page(d, n, n + 1));
-                    self.goto = Some(n + 1);
-                }
-                if ui.add_enabled(len > 1, egui::Button::new("Delete")).clicked() { self.edit(|d| edit::delete(d, n)); }
-                ui.separator();
-                if ui.button("Insert PDF after…").clicked() {
-                    if let Some(p) = dialog().pick_file() {
-                        match std::fs::read(p) {
-                            Ok(b) => self.edit(|d| edit::insert(d, n, &b).map(|_| ())),
-                            Err(e) => self.msg = e.to_string(),
-                        }
-                    }
-                }
-            });
-            if ui.button("Print").on_hover_text("Ctrl+P").clicked() { self.commit_text(); if !self.marked() { self.open_print(); } }
-            if ui.button("OCR").on_hover_text("Make scanned pages searchable").clicked() { self.commit_text(); self.open_ocr(); }
-            if ui.button("Convert").on_hover_text("To Word, text, pictures, or a PDF of chosen pages").clicked() { self.commit_text(); if !self.marked() { self.open_convert(); } }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.selectable_label(self.night, "Night").clicked() {
-                    self.night = !self.night;
-                    ui.ctx().set_theme(if self.night { egui::ThemePreference::Dark } else { egui::ThemePreference::System });
-                }
-                if ui.selectable_label(self.sidebar, "Pages").clicked() { self.sidebar = !self.sidebar; }
-                if ui.selectable_label(self.find_open, "Find").clicked() { self.find_open = !self.find_open; }
-                if ui.selectable_label(self.fit, "Fit").clicked() { self.fit = true; }
-                if ui.button("+").clicked() { self.set_zoom(self.zoom * 1.2); }
-                ui.label(format!("{:.0}%", self.zoom * 100.0));
-                if ui.button("-").clicked() { self.set_zoom(self.zoom / 1.2); }
-            });
-        });
+    /// A page's size as it is shown, in page points.
+    fn size(&self, p: usize) -> [f32; 2] {
+        let [w, h] = self.pages[p].0;
+        if self.turns[p] % 2 == 1 { [h, w] } else { [w, h] }
     }
 
-    /// The marking tools, floating over the bottom of the page.
-    fn tools(&mut self, ctx: &egui::Context) {
-        let area = egui::Area::new(egui::Id::unique("tools")).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -42.0));
-        area.show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).corner_radius(12).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (t, n, k) in [(Tool::Select, "Select", "V"), (Tool::Edit, "Edit text", "E: click a line to change it, drag it to move it"), (Tool::Highlight, "Highlight", "H"), (Tool::Pen, "Pen", "P"), (Tool::Rect, "Box", "R"), (Tool::Text, "Text", "T"), (Tool::Cover, "Cover", "W: hides content visually, does not remove it"), (Tool::Redact, "Redact", "X: mark areas, then remove what is under them for good")] {
-                        if ui.selectable_label(self.tool == t, n).on_hover_text(k).clicked() {
-                            self.commit_text();
-                            self.tool = t;
-                        }
-                    }
-                    ui.separator();
-                    if self.placing.is_some() {
-                        if ui.button(RichText::new("Place here").color(ACCENT)).on_hover_text("Enter. Drag it to move, and drag the dot to resize").clicked() { self.commit_text(); }
-                        if ui.button("Cancel").clicked() { self.placing = None; }
-                    } else if self.signature.is_some() {
-                        ui.menu_button("Sign", |ui| {
-                            if ui.button("Place signature").clicked() { self.commit_text(); self.place(None); }
-                            if ui.button("New signature…").clicked() { self.commit_text(); self.making = Some(Default::default()); }
-                        });
-                    } else if ui.button("Sign").on_hover_text("Draw a signature or use a picture of it").clicked() {
-                        self.commit_text();
-                        self.making = Some(Default::default());
-                    }
-                    if let Some(e) = &mut self.editing {
-                        ui.separator();
-                        let own = e.line.color;
-                        for c in std::iter::once(own).chain([[0, 0, 0], [200, 30, 30], [20, 90, 200], [18, 130, 90]].into_iter().filter(|c| *c != own)) {
-                            let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
-                            ui.painter().circle(r.center(), 6.5, Color32::from_rgb(c[0], c[1], c[2]), Stroke::new(1.0, Color32::GRAY));
-                            if e.color == c { ui.painter().circle_stroke(r.center(), 8.5, Stroke::new(1.5, ACCENT)); }
-                            if resp.clicked() { e.color = c; }
-                        }
-                        ui.add(egui::DragValue::new(&mut e.size).range(3.0..=200.0).speed(0.2).max_decimals(1).suffix(" pt"));
-                        let remove = ui.button("Delete").on_hover_text("Remove this line").clicked();
-                        let done = ui.button("Done").on_hover_text("Enter").clicked();
-                        if remove { e.text.clear(); }
-                        if remove || done { self.commit_text(); }
-                    }
-                    if !matches!(self.tool, Tool::Select | Tool::Cover | Tool::Edit | Tool::Redact) {
-                        ui.separator();
-                        for (i, c) in COLORS.iter().enumerate() {
-                            let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
-                            ui.painter().circle_filled(r.center(), 6.5, Color32::from_rgb(c[0], c[1], c[2]));
-                            if self.color == i { ui.painter().circle_stroke(r.center(), 8.5, Stroke::new(1.5, ACCENT)); }
-                            if resp.clicked() { self.color = i; }
-                        }
-                    }
-                    if self.tool == Tool::Redact {
-                        ui.separator();
-                        if self.redacting.is_some() {
-                            ui.spinner();
-                            ui.label("Removing…");
-                        } else {
-                            if self.find_open && !self.hits.is_empty() && ui.button(format!("Mark {} found", self.hits.len())).on_hover_text("Mark every search result").clicked() {
-                                let new: Vec<_> = self.hits.iter().flat_map(|h| self.lines(h.0, h.1, h.2).into_iter().map(|r| (h.0, r))).collect();
-                                for m in new { if !self.marks.contains(&m) { self.marks.push(m); } }
-                            }
-                            if self.marks.is_empty() {
-                                ui.label(RichText::new("Drag over what should go").weak());
-                            } else {
-                                let red = egui::Button::new(RichText::new(format!("Remove {}", self.marks.len())).color(Color32::WHITE)).fill(Color32::from_rgb(190, 45, 40));
-                                if ui.add(red).on_hover_text("Delete everything under the marks from the PDF").clicked() { self.redact(); }
-                                if ui.button("Clear marks").clicked() { self.marks.clear(); }
-                            }
-                        }
-                    }
-                    if self.tool == Tool::Text { ui.add(egui::DragValue::new(&mut self.size).range(6.0..=96.0).suffix(" pt")); }
-                    ui.separator();
-                    if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo")).clicked() { self.step(true); }
-                    if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo")).clicked() { self.step(false); }
-                });
-            });
-        });
+    fn spot(&self, p: usize, min: Pos2, z: f32) -> Spot {
+        Spot { r: Rect::from_min_size(min, Vec2::from(self.size(p)) * z), z, turn: self.turns[p], size: self.pages[p].0 }
+    }
+
+    /// Turn pages for reading. The document stays as it is.
+    fn turn_view(&mut self, all: bool, by: u8) {
+        if self.pages.is_empty() { return; }
+        self.commit_text();
+        let some = if all { 0..self.pages.len() } else { self.cur..self.cur + 1 };
+        for t in &mut self.turns[some] { *t = (*t + by) % 4; }
+        self.goto = Some(self.cur);
+    }
+
+    /// Typing and placing need the page as it is in the file.
+    fn straighten(&mut self, p: usize, y: f32) {
+        if self.turns[p] != 0 {
+            self.turns[p] = 0;
+            (self.goto, self.goto_y) = (Some(p), (y - self.view / 3.0).max(0.0));
+            self.msg = "The page was turned back, so you can type on it.".into();
+        }
     }
 
     fn thumbs(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.add_space(4.0);
             for p in 0..self.pages.len() {
-                let [w, h] = self.pages[p].0;
+                let [w, h] = self.size(p);
                 let s = (104.0 / w).min(150.0 / h);
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h * s + 24.0), Sense::click());
                 if !ui.is_rect_visible(r) { continue; }
                 let img = Rect::from_min_size(pos2(r.center().x - w * s / 2.0, r.top()), vec2(w, h) * s);
                 ui.painter().rect_filled(img, 2.0, Color32::WHITE);
-                if let Some(t) = self.texture(p, Kind::Thumb, s * 1.5) { picture(ui, t, img); }
+                if let Some(t) = self.texture(p, Kind::Thumb, s * 1.5) { self.spot(p, img.min, s).picture(ui, t); }
                 if p == self.cur { ui.painter().rect_stroke(img.expand(2.0), 3.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside); }
                 ui.painter().text(pos2(r.center().x, img.bottom() + 5.0), egui::Align2::CENTER_TOP, p + 1, egui::FontId::proportional(11.0), ui.visuals().weak_text_color());
                 if resp.clicked() { self.goto = Some(p); }
@@ -943,13 +904,17 @@ impl Folio {
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_size();
-        let maxw = self.pages.iter().fold(1.0f32, |a, p| a.max(p.0[0]));
-        if self.fit { self.zoom = ((avail.x - 48.0) / maxw).clamp(0.2, 2.5); }
+        let sizes: Vec<_> = (0..self.pages.len()).map(|p| self.size(p)).collect();
+        let (maxw, maxh) = sizes.iter().fold((1.0f32, 1.0f32), |a, s| (a.0.max(s[0]), a.1.max(s[1])));
+        if self.fit {
+            let z = (avail.x - 36.0) / maxw;
+            self.zoom = if self.whole { z.min((avail.y - 28.0) / maxh) } else { z }.clamp(0.2, 2.5);
+        }
         let dz = ui.input(|i| i.zoom_delta());
         if dz != 1.0 { self.set_zoom(self.zoom * dz); }
         let (z, gap) = (self.zoom, 14.0);
         self.view = avail.y / z;
-        let total = self.pages.iter().map(|p| p.0[1] * z + gap).sum::<f32>() + gap + 60.0;
+        let total = sizes.iter().map(|s| s[1] * z + gap).sum::<f32>() + gap + 60.0;
         let ppp = ui.ctx().pixels_per_point();
         egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
             let (area, _) = ui.allocate_exact_size(vec2((maxw * z + 32.0).max(avail.x), total), Sense::hover());
@@ -957,7 +922,7 @@ impl Folio {
             let mut y = area.top() + gap;
             let mut best = (f32::MAX, 0);
             for p in 0..self.pages.len() {
-                let size = Vec2::from(self.pages[p].0) * z;
+                let size = Vec2::from(sizes[p]) * z;
                 let r = Rect::from_min_size(pos2(area.center().x - size.x / 2.0, y), size);
                 y += size.y + gap;
                 if self.goto == Some(p) {
@@ -972,21 +937,23 @@ impl Folio {
                     if r.bottom() < clip.top() - 3000.0 || r.top() > clip.bottom() + 3000.0 { self.tex.remove(&(p, Kind::Page)); }
                     continue;
                 }
-                self.page(ui, p, r, z, ppp);
+                icons::note(ui, &format!("page {}", p + 1), r);
+                self.page(ui, p, self.spot(p, r.min, z), ppp);
             }
             self.cur = best.1;
         });
     }
 
-    fn page(&mut self, ui: &mut egui::Ui, p: usize, r: Rect, z: f32, ppp: f32) {
+    fn page(&mut self, ui: &mut egui::Ui, p: usize, spot: Spot, ppp: f32) {
+        let (r, z) = (spot.r, spot.z);
         let paper = if self.night { Color32::from_gray(30) } else { Color32::WHITE };
         ui.painter().rect_filled(r, 2.0, paper);
         // Cap bitmap size so a huge page cannot exhaust memory.
         let longest = r.width().max(r.height()) * ppp;
         let scale = z * ppp * (6000.0 / longest).min(1.0);
-        if let Some(t) = self.texture(p, Kind::Page, scale) { picture(ui, t, r); }
+        if let Some(t) = self.texture(p, Kind::Page, scale) { spot.picture(ui, t); }
         if !self.text.contains_key(&p) { self.request(p, Kind::Text, 1.0); }
-        let to = |q: [f32; 4]| Rect::from_min_max(r.min + vec2(q[0], q[1]) * z, r.min + vec2(q[2], q[3]) * z);
+        let to = |q: [f32; 4]| spot.rect(q);
         let paint = ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
         if self.find_open {
             for (i, h) in self.hits.iter().enumerate().filter(|h| h.1.0 == p) {
@@ -1001,8 +968,8 @@ impl Folio {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(if matches!(self.tool, Tool::Select | Tool::Highlight | Tool::Text | Tool::Edit) { egui::CursorIcon::Text } else { egui::CursorIcon::Crosshair });
         }
-        let at = |q: Pos2| { let v = (q - r.min) / z; [v.x, v.y] };
-        self.show_fields(ui, p, r, z);
+        let at = |q: Pos2| spot.at(q);
+        self.show_fields(ui, p, spot);
         let mut field = None;
         if self.tool == Tool::Select && !resp.dragged()
             && let Some(q) = resp.hover_pos().or(resp.interact_pointer_pos())
@@ -1031,7 +998,10 @@ impl Folio {
             self.commit_text();
             if let Some(f) = field.filter(|_| !same) { self.use_field(p, f); }
             if self.tool == Tool::Text && !had {
-                if let Some(q) = resp.interact_pointer_pos() { self.typing = Some((p, at(q), String::new())); }
+                if let Some(q) = resp.interact_pointer_pos().map(at) {
+                    self.straighten(p, q[1]);
+                    self.typing = Some((p, q, String::new()));
+                }
             }
         }
         let red = Color32::from_rgb(200, 45, 40);
@@ -1062,7 +1032,7 @@ impl Folio {
                     if let (Some(a), Some(b)) = (self.nearest(p, a), self.nearest(p, b)) { self.sel = Some((p, a, b)); }
                 }
                 Tool::Pen => {
-                    let pts = self.drag.iter().map(|q| r.min + vec2(q[0], q[1]) * z).collect();
+                    let pts = self.drag.iter().map(|q| spot.pos(*q)).collect();
                     paint.add(egui::Shape::line(pts, Stroke::new(2.0 * z, col)));
                 }
                 Tool::Rect => { paint.rect_stroke(to(q), 0.0, Stroke::new(1.5 * z, col), egui::StrokeKind::Middle); }
@@ -1071,7 +1041,8 @@ impl Folio {
                 Tool::Text => {}
                 Tool::Edit => {
                     if self.editing.is_none() && let Some(l) = self.line_at(p, a) {
-                        let r = to(l.r).translate(vec2(b[0] - a[0], b[1] - a[1]) * z);
+                        let (x, y) = (b[0] - a[0], b[1] - a[1]);
+                        let r = to([l.r[0] + x, l.r[1] + y, l.r[2] + x, l.r[3] + y]);
                         paint.rect(r, 2.0, ACCENT.gamma_multiply(0.15), Stroke::new(1.0, ACCENT), egui::StrokeKind::Outside);
                     }
                 }
@@ -1176,72 +1147,41 @@ impl Folio {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.next = Some(Next::Close);
         }
-        egui::Panel::top("bar").exact_size(42.0).show(ui, |ui| self.toolbar(ui));
-        if self.find_open {
-            egui::Panel::top("find").exact_size(36.0).show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.find).hint_text("Find in document").desired_width(240.0));
-                    if self.find.is_empty() { r.request_focus(); }
-                    if r.changed() {
-                        self.hit = 0;
-                        for p in 0..self.pages.len() {
-                            if !self.text.contains_key(&p) { self.request(p, Kind::Text, 1.0); }
-                        }
-                        self.search();
-                        self.jump(0);
-                    }
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if enter { r.request_focus(); }
-                    if ui.button("Previous").clicked() { self.jump(-1); }
-                    if ui.button("Next").clicked() || enter { self.jump(1); }
-                    if !self.find.is_empty() {
-                        ui.label(if self.hits.is_empty() { "No matches".into() } else { format!("{} of {}", self.hit + 1, self.hits.len()) });
-                    }
-                });
-            });
+        let bar = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(8, 0));
+        egui::Panel::top("bar").exact_size(46.0).frame(bar).show(ui, |ui| self.toolbar(ui));
+        if self.find_open && !self.pages.is_empty() {
+            egui::Panel::top("find").exact_size(38.0).show(ui, |ui| self.find_bar(ui));
         }
-        egui::Panel::bottom("status").exact_size(26.0).show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                if !self.pages.is_empty() {
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.goto_text).hint_text((self.cur + 1).to_string()).desired_width(34.0));
-                    if r.lost_focus() {
-                        if let Ok(n) = self.goto_text.trim().parse::<usize>() { self.goto = Some(n.clamp(1, self.pages.len()) - 1); }
-                        self.goto_text.clear();
-                    }
-                    ui.label(format!("of {}", self.pages.len()));
-                    let n = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    ui.label(RichText::new(format!("{n}{}", if self.dirty { " (edited)" } else { "" })).weak());
-                }
-                if !self.back.is_empty() && ui.button("Back").on_hover_text("Alt+Left: return to where you were").clicked() { self.go_back(); }
-                ui.label(&self.msg);
-            });
-        });
-        if self.sidebar && !self.pages.is_empty() {
-            let both = !self.nav.marks.is_empty();
-            let list = both && self.contents;
-            egui::Panel::left(if list { "contents" } else { "pages" }).exact_size(if list { 260.0 } else { 140.0 }).resizable(false).show(ui, |ui| {
-                if both {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        ui.spacing_mut().button_padding.x = 6.0;
-                        if ui.selectable_label(!list, "Thumbs").clicked() { self.contents = false; }
-                        if ui.selectable_label(list, "Contents").clicked() { self.contents = true; }
-                    });
-                    ui.add_space(4.0);
-                }
-                if list { self.contents(ui) } else { self.thumbs(ui) }
-            });
+        if self.panel_open {
+            let side = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(6, 0));
+            egui::Panel::left("tools").exact_size(226.0).resizable(false).frame(side).show(ui, |ui| self.side(ui));
         }
         let desk = if ui.visuals().dark_mode { Color32::from_gray(16) } else { Color32::from_gray(238) };
-        egui::CentralPanel::no_frame().frame(egui::Frame::NONE.fill(desk)).show(ui, |ui| {
-            if self.pages.is_empty() {
-                ui.centered_and_justified(|ui| ui.label(RichText::new("Drop a PDF, picture or Word file here, or press Ctrl+O").size(18.0).weak()));
-            } else {
-                self.canvas(ui);
+        if !self.pages.is_empty() {
+            let slim = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(4, 0));
+            egui::Panel::right("rail").exact_size(42.0).resizable(false).frame(slim).show(ui, |ui| self.rail(ui));
+            if self.sidebar {
+                let list = self.contents && !self.nav.marks.is_empty();
+                egui::Panel::right(if list { "contents" } else { "pages" }).exact_size(if list { 260.0 } else { 140.0 }).resizable(false).show(ui, |ui| {
+                    ui.add_space(8.0);
+                    if list {
+                        ui.label(RichText::new("Contents").size(15.0).strong());
+                        ui.add_space(4.0);
+                        self.contents(ui);
+                    } else {
+                        self.thumbs(ui);
+                    }
+                });
             }
+            let quick = egui::Frame::NONE.fill(desk).inner_margin(egui::Margin { left: 8, ..Default::default() });
+            egui::Panel::left("quick").exact_size(48.0).resizable(false).show_separator_line(false).frame(quick).show(ui, |ui| self.quick(ui));
+        }
+        let area = ui.available_rect_before_wrap();
+        egui::CentralPanel::no_frame().frame(egui::Frame::NONE.fill(desk)).show(ui, |ui| {
+            if self.pages.is_empty() { self.welcome(ui) } else { self.canvas(ui) }
         });
-        if !self.pages.is_empty() { self.tools(&ctx); }
+        if !self.pages.is_empty() { self.options(&ctx, area); }
+        self.toast(&ctx, area);
         self.dialogs(&ctx);
         self.signature_window(&ctx);
         self.update_window(&ctx);
