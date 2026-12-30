@@ -29,6 +29,7 @@ pub struct Link {
 }
 
 pub struct Mark {
+    pub id: ObjectId,
     pub title: String,
     pub depth: usize,
     pub folded: bool,
@@ -40,6 +41,11 @@ pub struct Nav {
     pub marks: Vec<Mark>,
     pub links: HashMap<usize, Vec<Link>>,
     pub fields: HashMap<usize, Vec<crate::forms::Field>>,
+    pub notes: HashMap<usize, Vec<crate::notes::Note>>,
+    /// Whether Folio added headers and watermarks.
+    pub running: [bool; 2],
+    /// Signatures made with a certificate.
+    pub signed: Vec<crate::certify::Signed>,
 }
 
 pub fn on_screen(r: [f32; 4], tf: Affine) -> [f32; 4] {
@@ -148,20 +154,15 @@ impl Reader<'_> {
         }
     }
 
-    fn marks(&self, first: ObjectId, depth: usize, seen: &mut HashSet<ObjectId>, out: &mut Vec<Mark>) {
-        let mut next = Some(first);
-        // A damaged file may lead in circles.
-        while let Some(id) = next.filter(|id| seen.insert(*id)) {
-            let Ok(x) = self.d.get_dictionary(id) else { return };
+    fn marks(&self) -> Vec<Mark> {
+        let mut out = vec![];
+        for crate::outline::Item { id, depth, folded } in crate::outline::flat(self.d) {
+            let Ok(x) = self.d.get_dictionary(id) else { continue };
             let title = get(self.d, x, b"Title").and_then(|t| lopdf::decode_text_string(t).ok()).unwrap_or_default();
             let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-            let folded = get(self.d, x, b"Count").and_then(num).is_some_and(|n| n < 0.0);
-            out.push(Mark { title: if title.is_empty() { "Untitled".into() } else { title }, depth, folded, to: self.target(x, None) });
-            if let Some(k) = x.get(b"First").ok().and_then(|o| o.as_reference().ok()).filter(|_| depth < 40) {
-                self.marks(k, depth + 1, seen, out);
-            }
-            next = x.get(b"Next").ok().and_then(|o| o.as_reference().ok());
+            out.push(Mark { id, title: if title.is_empty() { "Untitled".into() } else { title }, depth, folded, to: self.target(x, None) });
         }
+        out
     }
 }
 
@@ -175,6 +176,9 @@ pub fn read(bytes: &[u8]) -> Nav {
     let Ok(d) = Document::load_mem(bytes) else { return nav };
     let pages = crate::edit::pages(&d);
     nav.fields = crate::forms::read(&d);
+    nav.notes = crate::notes::read(&d);
+    nav.running = crate::running::any(&d, &pages);
+    nav.signed = crate::certify::signed(&d, bytes);
     let mut r = Reader { d: &d, pages: pages.iter().enumerate().map(|(i, p)| (*p, i)).collect(), names: HashMap::new() };
     let Ok(cat) = d.catalog() else { return nav };
     if let Some(old) = dict(&d, cat, b"Dests") {
@@ -183,9 +187,7 @@ pub fn read(bytes: &[u8]) -> Nav {
     if let Some(tree) = dict(&d, cat, b"Names").and_then(|n| dict(&d, n, b"Dests")) {
         r.collect(tree, &mut HashSet::new());
     }
-    if let Some(first) = dict(&d, cat, b"Outlines").and_then(|o| o.get(b"First").ok()?.as_reference().ok()) {
-        r.marks(first, 0, &mut HashSet::new(), &mut nav.marks);
-    }
+    nav.marks = r.marks();
     for (i, p) in pages.iter().enumerate() {
         let Some(Object::Array(v)) = d.get_dictionary(*p).ok().and_then(|p| get(&d, p, b"Annots")) else { continue };
         for x in v.iter().filter_map(|a| direct(&d, a).as_dict().ok()) {

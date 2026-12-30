@@ -1,7 +1,8 @@
+use crate::tabs::Tabs;
 use crate::convert::{self, To};
 use crate::pick::{From, Pick, Subset};
 use crate::print::{Order, Scale, Turn};
-use crate::{Folio, dialogs, edit, engine, engine::Kind, ocr, print};
+use crate::{dialogs, edit, engine, engine::Kind, ocr, print};
 use eframe::egui::{self, Event};
 use lopdf::{Document, Object, Stream, dictionary};
 use std::path::PathBuf;
@@ -92,16 +93,22 @@ fn marks_are_drawn_and_saved() {
 /// Drives the real interface with simulated input, without opening a window.
 struct Robot {
     ctx: egui::Context,
-    app: Folio,
+    /// The whole window. What belongs to the document in front can be used directly.
+    app: Tabs,
     time: f64,
     labels: Vec<(String, egui::Pos2)>,
+    /// Textures and shapes of the last frame, to draw the window as a picture.
+    tex: std::collections::HashMap<egui::TextureId, ([usize; 2], Vec<egui::Color32>)>,
+    shapes: Vec<egui::epaint::ClippedShape>,
+    /// Size of the window, if not the usual one.
+    size: Option<egui::Vec2>,
 }
 
 impl Robot {
     fn new(file: PathBuf) -> Self {
         let ctx = egui::Context::default();
-        let app = Folio::new(&ctx, Some(file));
-        let mut r = Self { ctx, app, time: 0.0, labels: vec![] };
+        let app = Tabs::new(&ctx, vec![file]);
+        let mut r = Self { ctx, app, time: 0.0, labels: vec![], tex: Default::default(), shapes: vec![], size: None };
         r.settle();
         r
     }
@@ -109,13 +116,28 @@ impl Robot {
     fn frame(&mut self, events: Vec<Event>) {
         self.time += 0.05;
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 800.0))),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size.unwrap_or(egui::vec2(1100.0, 800.0)))),
             time: Some(self.time),
             events,
             ..Default::default()
         };
         let app = &mut self.app;
         let out = self.ctx.run_ui(input, |ui| app.draw(ui));
+        for (id, part) in out.textures_delta.set.iter().flat_map(|(id, l)| l.iter().map(move |p| (id, p))) {
+            let egui::ImageData::Color(new) = &part.image;
+            match part.pos {
+                None => _ = self.tex.insert(*id, (new.resolution(), new.pixels().to_vec())),
+                Some([x, y]) => {
+                    let t = self.tex.get_mut(id).unwrap();
+                    let [w, h] = new.resolution();
+                    for j in 0..h {
+                        let to = (y + j) * t.0[0] + x;
+                        t.1[to..to + w].copy_from_slice(&new.pixels()[j * w..(j + 1) * w]);
+                    }
+                }
+            }
+        }
+        self.shapes = out.shapes.clone();
         self.labels = out
             .shapes
             .iter()
@@ -124,6 +146,49 @@ impl Robot {
                 _ => None,
             })
             .collect();
+    }
+
+    /// Draw the window without a graphics card.
+    fn picture(&mut self, name: &str) {
+        // Time for previews and pages to arrive.
+        for _ in 0..50 {
+            self.frame(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (w, h) = (1100usize, 800usize);
+        let mut px = vec![[0f32; 3]; w * h];
+        for p in self.ctx.tessellate(self.shapes.clone(), 1.0) {
+            let egui::epaint::Primitive::Mesh(m) = p.primitive else { continue };
+            let Some(t) = self.tex.get(&m.texture_id) else { continue };
+            let c = p.clip_rect;
+            for i in m.indices.chunks(3) {
+                let v = [0, 1, 2].map(|k| m.vertices[i[k] as usize]);
+                let edge = |a: egui::Pos2, b: egui::Pos2, q: egui::Pos2| (b.x - a.x) * (q.y - a.y) - (b.y - a.y) * (q.x - a.x);
+                let all = edge(v[0].pos, v[1].pos, v[2].pos);
+                if all == 0.0 { continue; }
+                let span = |f: fn(egui::Pos2) -> f32, lo: f32, hi: f32, most: usize| {
+                    let (a, b) = (v.iter().map(|v| f(v.pos)).fold(f32::MAX, f32::min).max(lo), v.iter().map(|v| f(v.pos)).fold(f32::MIN, f32::max).min(hi));
+                    (a - 0.5).ceil().max(0.0) as usize..((b - 0.5).ceil().max(0.0) as usize).min(most)
+                };
+                for y in span(|p| p.y, c.top(), c.bottom(), h) {
+                    for x in span(|p| p.x, c.left(), c.right(), w) {
+                        let q = egui::pos2(x as f32 + 0.5, y as f32 + 0.5);
+                        let k = [edge(v[1].pos, v[2].pos, q) / all, edge(v[2].pos, v[0].pos, q) / all, edge(v[0].pos, v[1].pos, q) / all];
+                        if k.iter().any(|k| *k < 0.0) { continue; }
+                        let mix = |f: &dyn Fn(usize) -> f32| (0..3).map(|i| f(i) * k[i]).sum::<f32>();
+                        let (tx, ty) = (mix(&|i| v[i].uv.x) * t.0[0] as f32 - 0.5, mix(&|i| v[i].uv.y) * t.0[1] as f32 - 0.5);
+                        let near = |u: f32, n: usize| (u.round().max(0.0) as usize).min(n - 1);
+                        let a = t.1[near(ty, t.0[1]) * t.0[0] + near(tx, t.0[0])].to_array();
+                        let col = |n: usize| mix(&|i| v[i].color.to_array()[n] as f32) * a[n] as f32 / 65025.0;
+                        let under = 1.0 - col(3);
+                        let o = &mut px[y * w + x];
+                        for n in 0..3 { o[n] = col(n) + o[n] * under; }
+                    }
+                }
+            }
+        }
+        let raw = px.iter().flat_map(|p| p.map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8)).collect();
+        image::RgbImage::from_raw(w as u32, h as u32, raw).unwrap().save(std::env::var("FOLIO_SAMPLE").unwrap() + "-" + name + ".png").unwrap();
     }
 
     /// Run frames until the text of page 1 has arrived.
@@ -364,14 +429,14 @@ fn print_subsets_to_file() {
     assert!(print::sizes("Microsoft Print to PDF").iter().any(|s| s.id == 9 && s.name.contains("210 × 297")));
     let lines = ["Page one", "Page two", "Page three", "Page four", "Page five"];
     let b = Arc::new(sample(&lines));
-    let run = |pages: &[usize], layout: print::Layout, paper: Option<i16>| {
-        let out = std::env::temp_dir().join(format!("folio-print-{}-{}-{paper:?}-{}.pdf", run(), layout.per_side(), pages.len()));
+    let go = |sides: &[Vec<usize>], layout: print::Layout, paper: Option<i16>| {
+        let out = std::env::temp_dir().join(format!("folio-print-{}-{}-{paper:?}-{}.pdf", run(), layout.per_side(), sides.len()));
         let _ = std::fs::remove_file(&out);
         let job = print::Job {
             printer: "Microsoft Print to PDF".into(),
             settings: print::settings("Microsoft Print to PDF", None, false).map(|s| s.with("Microsoft Print to PDF", paper, None)),
             name: "Folio test".into(),
-            sides: print::sides(pages, layout.per_side(), 1),
+            sides: sides.to_vec(),
             layout,
             max_dpi: 300.0,
             output: Some(out.clone()),
@@ -391,6 +456,7 @@ fn print_subsets_to_file() {
         }
         panic!("nothing was printed");
     };
+    let run = |pages: &[usize], layout: print::Layout, paper| go(&print::sides(pages, layout.per_side(), 1), layout, paper);
     let one = print::Layout::default();
     let even = Pick { subset: Subset::Even, ..Default::default() }.pages(0, 5).unwrap();
     assert_eq!(run(&even, one, None).0, ["Page two", "Page four"]);
@@ -408,6 +474,11 @@ fn print_subsets_to_file() {
     assert_eq!(size(&d), [[420, 297]; 2]);
     if let Ok(p) = std::env::var("FOLIO_PRINT") { std::fs::write(p, &d[..]).unwrap(); }
     assert!(four[0].contains("Page four") && four[1].contains("Page five"), "{four:?}");
+    // A booklet sheet on its side: the last page left of the first, then the second left of the third.
+    let l = print::Layout { cols: 2, swap: false, turn: Turn::Landscape, ..one };
+    let printed = go(&print::booklet(&[0, 1, 2, 3]), l, Some(9));
+    assert_eq!(size(&printed.1), [[297, 210]; 2]);
+    assert!(printed.0[0].find("four") < printed.0[0].find("one") && printed.0[1].find("two") < printed.0[1].find("three"), "{:?}", printed.0);
 }
 
 /// Needs Microsoft Word. Run with: ./build.ps1 test --ignored
@@ -1450,15 +1521,16 @@ fn reopen_where_it_was_left() {
     (r.app.goto, r.app.goto_y) = (Some(2), 200.0);
     for _ in 0..40 { r.frame(vec![]); }
     assert_eq!(r.app.cur, 2);
-    // Two PDFs at once: the second gets its own window.
-    r.app.request_open(vec![g.clone(), f.clone()]);
-    assert!(r.app.msg.contains("[window ") && r.app.msg.contains("left.pdf]"), "{}", r.app.msg);
+    // Opening another one keeps the place of this one.
+    r.app.request_open(vec![g.clone()]);
+    for _ in 0..3 { r.frame(vec![]); }
     let mut r = Robot::new(g.clone());
     r.app.request_open(vec![f.clone()]);
     for _ in 0..40 { r.frame(vec![]); }
     assert!(r.app.cur == 2 && (r.app.top - 200.0).abs() < 1.0, "{} {}", r.app.cur, r.app.top);
     // Off: it starts at the first page.
     r.app.remember = false;
+    r.key(egui::Key::W, egui::Modifiers::COMMAND);
     r.app.request_open(vec![f.clone()]);
     for _ in 0..40 { r.frame(vec![]); }
     assert_eq!(r.app.cur, 0);
@@ -1471,8 +1543,8 @@ fn reopen_where_it_was_left() {
 fn update_from_github() {
     use crate::update;
     let ctx = egui::Context::default();
-    let app = Folio::new(&ctx, None);
-    let mut r = Robot { ctx, app, time: 0.0, labels: vec![] };
+    let app = Tabs::new(&ctx, vec![]);
+    let mut r = Robot { ctx, app, time: 0.0, labels: vec![], tex: Default::default(), shapes: vec![], size: None };
     let done = |r: &mut Robot| {
         for _ in 0..6000 {
             r.frame(vec![]);
@@ -1495,4 +1567,880 @@ fn update_from_github() {
     } else {
         assert!(matches!(r.app.update, Some(update::State::Newest)));
     }
+}
+
+/// Every kind of mark is drawn, read back, moved and deleted again.
+#[test]
+fn annotations_move_and_go() {
+    use crate::{Mark, notes, notes::STAMPS};
+    let b = Arc::new(sample(&["Hello Folio, this line gets marked"]));
+    let info = engine::page_info(&b).unwrap();
+    let mut d = edit::load(&b).unwrap();
+    let line = [72.0, 72.0, 250.0, 90.0];
+    let all = [
+        Mark::Underline(vec![line]),
+        Mark::Strike(vec![[72.0, 110.0, 250.0, 128.0]]),
+        Mark::Note([300.0, 70.0], "Ask (Ana) about é".into()),
+        Mark::Stamp([200.0, 200.0], STAMPS[0].into(), "30 Dec 2026".into()),
+        Mark::Distance([100.0, 300.0], [300.0, 350.0], "12.3 m".into()),
+        Mark::Area(vec![[100.0, 400.0], [300.0, 400.0], [320.0, 500.0], [90.0, 520.0]], "45.6 m²".into()),
+        Mark::Pen(vec![[400.0, 400.0], [450.0, 450.0]], 2.0),
+        Mark::Text([400.0, 500.0], "typed".into(), 14.0),
+    ];
+    for m in &all { edit::mark(&mut d, 0, info[0].1, m, [0.8, 0.1, 0.1]).unwrap(); }
+    let out = Arc::new(edit::save(&mut d).unwrap());
+    if let Ok(p) = std::env::var("FOLIO_SAMPLE") { std::fs::write(p + "-marks.pdf", &out[..]).unwrap(); }
+    let read = |b: &[u8]| notes::read(&edit::load(b).unwrap()).remove(&0).unwrap_or_default();
+    let n = read(&out);
+    assert_eq!(n.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(), ["Underline", "StrikeOut", "Text", "Stamp", "Line", "Polygon", "Ink", "FreeText"]);
+    assert_eq!((n[2].text.as_str(), n[3].text.as_str(), n[5].text.as_str()), ("Ask (Ana) about é", "APPROVED 30 Dec 2026", "45.6 m²"));
+    let t = text(&out, 0);
+    for s in ["APPROVED", "12.3 m", "45.6 m²", "typed"] { assert!(t.contains(s), "{s}: {t}"); }
+    // Moved and made larger: what is drawn follows.
+    let ink = |b: &Arc<Vec<u8>>, r: [f32; 4]| dark_or_colored(b, r);
+    assert!(ink(&out, [400.0, 400.0, 450.0, 450.0]) > 0.01);
+    let mut d = edit::load(&out).unwrap();
+    notes::fit(&mut d, 0, 6, info[0].1, [100.0, 600.0, 300.0, 700.0]).unwrap();
+    let moved = Arc::new(edit::save(&mut d).unwrap());
+    assert!(ink(&moved, [400.0, 400.0, 450.0, 450.0]) == 0.0 && ink(&moved, [100.0, 600.0, 300.0, 700.0]) > 0.005);
+    let r = crate::links::on_screen(read(&moved)[6].r, info[0].1);
+    assert!((r[0] - 100.0).abs() < 0.1 && (r[3] - 700.0).abs() < 0.1, "{r:?}");
+    // Deleted: nothing of it stays in the file.
+    let mut d = edit::load(&out).unwrap();
+    assert_eq!(notes::typed(&d, 0, 7), Some((14.0, [0.8, 0.1, 0.1])));
+    notes::remove(&mut d, 0, 3).unwrap();
+    let gone = edit::save(&mut d).unwrap();
+    assert_eq!(read(&gone).len(), 7);
+    assert!(!unpacked(&gone).contains("APPROVED"));
+    let m = notes::Measure { scale: 100.0, unit: notes::UNITS[2] };
+    assert_eq!(m.distance([0.0, 0.0], [72.0, 0.0]), "2.54 m");
+    assert_eq!(m.area(&[[0.0, 0.0], [72.0, 0.0], [72.0, 72.0], [0.0, 72.0]]), "6.45 m²");
+}
+
+/// How much of an area is not white.
+fn dark_or_colored(b: &Arc<Vec<u8>>, r: [f32; 4]) -> f32 {
+    let pdf = engine::open(b).unwrap();
+    let (w, _, px) = engine::raster(&pdf.pages()[0], &hayro::RenderCache::new(), 1.0);
+    let (mut n, mut all) = (0, 0);
+    for y in r[1] as usize..r[3] as usize {
+        for x in r[0] as usize..r[2] as usize {
+            all += 1;
+            n += px[(y * w + x) * 4..][..3].iter().any(|v| *v < 200) as usize;
+        }
+    }
+    n as f32 / all as f32
+}
+
+#[test]
+fn choose_move_and_write_notes() {
+    use crate::Tool;
+    let f = file("notes", &["Hello Folio"]);
+    let mut r = Robot::new(f.clone());
+    let find = |r: &mut Robot| {
+        for _ in 0..200 {
+            r.frame(vec![]);
+            if r.app.nav_ver == r.app.ver { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        r.app.nav.notes.get(&0).cloned().unwrap_or_default()
+    };
+    let tf = r.app.pages[0].1;
+    let area = |n: &crate::notes::Note| crate::links::on_screen(n.r, tf);
+    // A box, chosen by a click, moved, made larger, and deleted.
+    r.key(egui::Key::R, Default::default());
+    r.drag(r.at(100.0, 200.0), r.at(200.0, 260.0));
+    r.key(egui::Key::V, Default::default());
+    find(&mut r);
+    r.click(r.at(150.0, 230.0));
+    assert_eq!(r.app.chosen, Some((0, 0)));
+    r.drag(r.at(150.0, 230.0), r.at(200.0, 330.0));
+    let n = find(&mut r);
+    let a = area(&n[0]);
+    assert!((a[0] - 148.5).abs() < 2.0 && (a[1] - 298.5).abs() < 2.0, "{a:?}");
+    assert_eq!(r.app.chosen, Some((0, 0)));
+    r.drag(r.at(a[2], a[3]), r.at(a[2] + 50.0, a[3] + 40.0));
+    let n = find(&mut r);
+    let b = area(&n[0]);
+    assert!((b[2] - a[2] - 50.0).abs() < 2.0 && (b[0] - a[0]).abs() < 0.5, "{b:?}");
+    r.key(egui::Key::Delete, Default::default());
+    assert!(find(&mut r).is_empty() && r.annots() == 0);
+    // A sticky note, then other words for it.
+    r.key(egui::Key::N, Default::default());
+    r.click(r.at(300.0, 300.0));
+    r.frame(vec![Event::Text("first".into())]);
+    r.press("Done");
+    assert_eq!(find(&mut r)[0].text, "first");
+    r.app.use_tool(Tool::Select);
+    r.click(r.at(310.0, 310.0));
+    assert!(r.app.noting.is_some());
+    r.frame(vec![]);
+    r.key(egui::Key::End, Default::default());
+    r.frame(vec![Event::Text(" words".into())]);
+    r.press("Done");
+    assert_eq!(find(&mut r)[0].text, "first words");
+    r.app.chosen = Some((0, 0));
+    r.app.delete_note();
+    find(&mut r);
+    // Typed text can be changed later, and stays one annotation.
+    r.key(egui::Key::T, Default::default());
+    r.click(r.at(100.0, 400.0));
+    r.frame(vec![Event::Text("old".into())]);
+    r.click(r.at(450.0, 450.0));
+    r.app.use_tool(Tool::Select);
+    assert_eq!(find(&mut r)[0].text, "old");
+    r.click(r.at(108.0, 408.0));
+    r.press("Edit text");
+    assert!(r.app.typing.is_some() && r.app.retyping.is_some());
+    r.frame(vec![]);
+    r.key(egui::Key::End, Default::default());
+    r.frame(vec![Event::Text("er".into())]);
+    r.click(r.at(450.0, 450.0));
+    let n = find(&mut r);
+    assert_eq!((n.len(), n[0].text.as_str()), (1, "older"), "{}", r.app.msg);
+    // Underline a word, measure, and stamp.
+    r.app.use_tool(Tool::Underline);
+    r.drag(r.at(73.0, 86.0), r.at(124.0, 86.0));
+    r.app.use_tool(Tool::Distance);
+    r.drag(r.at(100.0, 500.0), r.at(172.0, 500.0));
+    r.app.use_tool(Tool::Area);
+    for (x, y) in [(400.0, 300.0), (472.0, 300.0), (472.0, 372.0), (400.0, 300.0)] { r.click(r.at(x, y)); }
+    r.app.use_tool(Tool::Stamp);
+    r.click(r.at(300.0, 200.0));
+    let n = find(&mut r);
+    assert_eq!(n[1].kind, "Underline");
+    assert!(n[2].text.starts_with("25.4") && n[3].text.ends_with("mm²"), "{n:?}");
+    assert!(n[4].text.starts_with("APPROVED"));
+    std::fs::remove_file(f).unwrap();
+}
+
+#[test]
+fn bookmarks_change() {
+    use crate::outline::{self, Change::*};
+    let look = |b: &[u8]| crate::links::read(b).marks.iter().map(|m| format!("{}{}{}", ">".repeat(m.depth), m.title, if m.folded { "+" } else { "" })).collect::<Vec<_>>().join(" ");
+    let run = |b: &[u8], f: &dyn Fn(&mut Document, &[outline::Item]) -> Option<usize>| {
+        let mut d = edit::load(b).unwrap();
+        let v = outline::flat(&d);
+        let at = f(&mut d, &v);
+        (edit::save(&mut d).unwrap(), at)
+    };
+    // A PDF without bookmarks gets its first ones.
+    let mut b = sample(&["one", "two", "three"]);
+    for (i, t) in ["A", "B", "C", "Dé ✓"].iter().enumerate() {
+        b = run(&b, &|d, v| Some(outline::add(d, v, i.checked_sub(1), t, i.min(2), 500.0).unwrap())).0;
+    }
+    assert_eq!(look(&b), "A B C Dé ✓");
+    assert_eq!(crate::links::read(&b).marks[1].to, Some(crate::links::Target::Page(1, Some([0.0, 500.0]))));
+    let go = |b: &[u8], i, c| run(b, &|d, v| outline::change(d, v, i, c).unwrap());
+    let (b, at) = go(&b, 1, In);
+    assert_eq!((look(&b).as_str(), at), ("A >B C Dé ✓", Some(1)));
+    let (b, _) = go(&b, 2, In);
+    let (b, _) = go(&b, 2, In);
+    assert_eq!(look(&b), "A >B >>C Dé ✓");
+    // Not possible, so nothing happens.
+    assert_eq!(look(&go(&b, 0, Up).0), look(&b));
+    let (c, at) = go(&b, 3, Up);
+    assert_eq!((look(&c).as_str(), at), ("Dé ✓ A >B >>C", Some(0)));
+    let (c, at) = go(&c, 0, Down);
+    assert_eq!((look(&c), at), (look(&b), Some(3)));
+    assert_eq!(look(&go(&b, 1, Out).0), "A B >C Dé ✓");
+    // Folding is kept, and counts are those of the PDF rules.
+    let (f, _) = run(&b, &|d, v| { let mut v = v.to_vec(); v[0].folded = true; outline::change(d, &v, 3, Up).unwrap() });
+    assert_eq!(look(&f), "Dé ✓ A+ >B >>C");
+    let d = edit::load(&f).unwrap();
+    let count = |id| d.get_dictionary(id).unwrap().get(b"Count").unwrap().as_i64().unwrap();
+    let root = d.catalog().unwrap().get(b"Outlines").unwrap().as_reference().unwrap();
+    assert_eq!((count(root), count(outline::flat(&d)[1].id)), (2, -2));
+    let (c, _) = go(&b, 1, Delete);
+    assert_eq!(look(&c), "A Dé ✓");
+    assert_eq!(look(&go(&go(&c, 0, Delete).0, 0, Delete).0), "");
+    // The other details of old bookmarks stay.
+    let b = linked();
+    let (c, _) = go(&b, 2, Up);
+    assert_eq!(look(&c), "Last page Café+ >Part");
+    assert_eq!(crate::links::read(&c).marks[1].to, crate::links::read(&b).marks[0].to);
+}
+
+#[test]
+fn bookmarks_in_the_window() {
+    let f = file("marks", &["Hello Folio", "second page"]);
+    let mut r = Robot::new(f.clone());
+    let wait = |r: &mut Robot| for i in 0..600 { r.frame(vec![]); std::thread::sleep(std::time::Duration::from_millis(5)); if i > 10 && r.app.nav_ver == r.app.ver { break; } };
+    let names = |r: &Robot| r.app.nav.marks.iter().map(|m| m.title.clone()).collect::<Vec<_>>();
+    wait(&mut r);
+    // Named after the marked words.
+    r.drag(r.at(73.0, 86.0), r.at(124.0, 86.0));
+    r.key(egui::Key::B, egui::Modifiers::COMMAND);
+    r.frame(vec![]);
+    r.key(egui::Key::Enter, Default::default());
+    wait(&mut r);
+    assert_eq!(names(&r), ["Hello"]);
+    // The second one gets a typed name.
+    r.app.sel = None;
+    r.icon("Add bookmark");
+    r.frame(vec![Event::Text("Next".into())]);
+    r.key(egui::Key::Enter, Default::default());
+    wait(&mut r);
+    assert_eq!((names(&r), r.app.bookmark), (vec!["Hello".to_string(), "Next".into()], Some(1)));
+    r.icon("One level in");
+    wait(&mut r);
+    assert_eq!(r.app.nav.marks[1].depth, 1);
+    r.icon("Rename bookmark");
+    r.frame(vec![Event::Text("Other".into())]);
+    r.key(egui::Key::Enter, Default::default());
+    wait(&mut r);
+    assert_eq!(names(&r), ["Hello", "Other"]);
+    r.press("Hello");
+    r.icon("Delete bookmark");
+    wait(&mut r);
+    assert!(names(&r).is_empty() && r.app.nav_ver == r.app.ver);
+    r.key(egui::Key::Z, egui::Modifiers::COMMAND);
+    wait(&mut r);
+    assert_eq!(names(&r).len(), 2);
+    std::fs::remove_file(f).unwrap();
+}
+
+#[test]
+fn passwords() {
+    use crate::protect::{self, Failed};
+    use lopdf::{EncryptionState, EncryptionVersion, Permissions};
+    let plain = linked();
+    let said = |b: &[u8], p: &str| match protect::open(b, p) { Ok(Some((b, l))) => (text(&b, 0), l.owner), Ok(None) => ("not protected".into(), false), Err(Failed::Password) => ("password".into(), false), Err(Failed::Other) => ("other".into(), false) };
+    let words = text(&plain, 0);
+    assert_eq!(said(&plain, "").0, "not protected");
+    // Needed for opening.
+    let l = protect::new("sésame 1", true, Permissions::all()).unwrap();
+    let b = protect::seal(&plain, &l).unwrap();
+    assert!(!String::from_utf8_lossy(&b).contains("Last page") && !String::from_utf8_lossy(&b).contains("example.com"));
+    assert_eq!((said(&b, "").0.as_str(), said(&b, "wrong").0.as_str()), ("password", "password"));
+    assert_eq!(said(&b, "sésame 1"), (words.clone(), true));
+    let (open, l) = protect::open(&b, "sésame 1").ok().unwrap().unwrap();
+    let n = crate::links::read(&open);
+    assert_eq!((n.marks.len(), n.marks[0].title.as_str(), n.links[&0].len()), (3, "Café", 4));
+    // Saved again with the same password.
+    let again = protect::seal(&open, &l).unwrap();
+    assert_eq!((said(&again, "").0.as_str(), said(&again, "sésame 1")), ("password", (words.clone(), true)));
+    // Needed only for changes.
+    let l = protect::new("boss", false, Permissions::PRINTABLE).unwrap();
+    let b = protect::seal(&plain, &l).unwrap();
+    assert_eq!((said(&b, ""), said(&b, "boss")), ((words.clone(), false), (words.clone(), true)));
+    let l = protect::open(&b, "").ok().unwrap().unwrap().1;
+    assert!(l.allowed.contains(Permissions::PRINTABLE) && !l.allowed.intersects(Permissions::COPYABLE | Permissions::MODIFIABLE));
+    if let Ok(p) = std::env::var("FOLIO_SAMPLE") { std::fs::write(p + "-owner.pdf", &b).unwrap(); }
+    // The older kinds are opened, and kept as they are when saving.
+    for v in 0..3 {
+        let mut d = edit::load(&plain).unwrap();
+        d.trailer.set("ID", vec![Object::string_literal("0123456789abcdef"), Object::string_literal("0123456789abcdef")]);
+        let (owner_password, user_password, permissions) = ("own", "use", Permissions::PRINTABLE);
+        let filter: Arc<dyn lopdf::encryption::crypt_filters::CryptFilter> = Arc::new(lopdf::encryption::crypt_filters::Aes128CryptFilter);
+        let s = EncryptionState::try_from(match v {
+            0 => EncryptionVersion::V1 { document: &d, owner_password, user_password, permissions },
+            1 => EncryptionVersion::V2 { document: &d, owner_password, user_password, key_length: 128, permissions },
+            _ => EncryptionVersion::V4 { document: &d, encrypt_metadata: true, crypt_filters: [(b"StdCF".to_vec(), filter)].into(), stream_filter: b"StdCF".to_vec(), string_filter: b"StdCF".to_vec(), owner_password, user_password, permissions },
+        }).unwrap();
+        d.encrypt(&s).unwrap();
+        let b = edit::save(&mut d).unwrap();
+        assert_eq!((said(&b, "").0.as_str(), said(&b, "use"), said(&b, "own")), ("password", (words.clone(), false), (words.clone(), true)), "{v}");
+        let (open, l) = protect::open(&b, "own").ok().unwrap().unwrap();
+        let mut d = edit::load(&open).unwrap();
+        edit::rotate(&mut d, 0, 90).unwrap();
+        let b = protect::seal(&edit::save(&mut d).unwrap(), &l).unwrap();
+        assert_eq!((said(&b, "").0.as_str(), said(&b, "use").1, said(&b, "own").1), ("password", false, true), "{v}");
+        assert_eq!(engine::page_info(&Arc::new(protect::open(&b, "use").ok().unwrap().unwrap().0)).unwrap()[0].0, [792.0, 612.0]);
+    }
+}
+
+#[test]
+fn passwords_in_the_window() {
+    let f = file("lock", &["Hello Folio"]);
+    let mut r = Robot::new(f.clone());
+    // Put one on.
+    r.app.show_panel(crate::ui::Panel::All);
+    r.press("Protect");
+    r.press("Needed only to change it, and everyone can read it");
+    r.press("Copying text and pictures");
+    if let Some(crate::dialogs::Dialog::Protect(p)) = &mut r.app.dialog { (p.password, p.again) = ("boss".into(), "boss".into()); } else { panic!() }
+    for _ in 0..3 { r.frame(vec![]); }
+    let at = r.labels.iter().filter(|l| l.0 == "Protect").next_back().unwrap().1;
+    r.click(at);
+    assert!(r.app.lock.is_some() && r.app.dirty, "{}", r.app.msg);
+    r.key(egui::Key::S, egui::Modifiers::COMMAND);
+    assert_eq!(r.app.msg, "Saved");
+    assert!(edit::load(&std::fs::read(&f).unwrap()).is_ok_and(|d| d.was_encrypted()));
+    // Everyone can read it, but not change it.
+    let mut r = Robot::new(f.clone());
+    r.key(egui::Key::R, Default::default());
+    r.drag(r.at(100.0, 200.0), r.at(200.0, 260.0));
+    assert!(r.annots() == 0 && r.app.msg.contains("does not allow comments"), "{}", r.app.msg);
+    r.app.use_tool(crate::Tool::Select);
+    r.app.ask_protect();
+    r.frame(vec![]);
+    r.frame(vec![Event::Text("no".into())]);
+    r.press("Allow changes");
+    assert!(r.app.asking.is_some());
+    r.frame(vec![]);
+    r.frame(vec![Event::Text("boss".into())]);
+    r.key(egui::Key::Enter, Default::default());
+    assert!(r.app.asking.is_none() && r.app.msg.starts_with("You can change"), "{}", r.app.msg);
+    r.key(egui::Key::R, Default::default());
+    r.drag(r.at(100.0, 200.0), r.at(200.0, 260.0));
+    assert_eq!(r.annots(), 1);
+    // Now one for opening.
+    r.app.protect(&crate::protect::Protect { password: "in".into(), ..Default::default() });
+    r.key(egui::Key::S, egui::Modifiers::COMMAND);
+    let ctx = egui::Context::default();
+    let mut r = Robot { app: Tabs::new(&ctx, vec![f.clone()]), ctx, time: 0.0, labels: vec![], tex: Default::default(), shapes: vec![], size: None };
+    for _ in 0..3 { r.frame(vec![]); }
+    assert!(r.app.pages.is_empty() && r.app.asking.is_some());
+    r.frame(vec![Event::Text("in".into())]);
+    r.press("Open");
+    r.settle();
+    assert_eq!(r.annots(), 1);
+    // And off again.
+    r.app.remove_password();
+    r.key(egui::Key::S, egui::Modifiers::COMMAND);
+    assert!(edit::load(&std::fs::read(&f).unwrap()).is_ok_and(|d| !d.was_encrypted()));
+    std::fs::remove_file(f).unwrap();
+}
+
+#[test]
+fn headers_and_watermarks() {
+    use crate::running::{self, Header, Kind as Running, Watermark};
+    let mut d = edit::load(&sample(&["Hello Folio", "second", "third"])).unwrap();
+    edit::rotate(&mut d, 1, 90).unwrap();
+    let b = Arc::new(edit::save(&mut d).unwrap());
+    let info = engine::page_info(&b).unwrap();
+    let mut h = Header { prefix: "ACME-".into(), bates: 41, first: 5, ..Default::default() };
+    (h.text[0], h.text[4], h.text[5]) = ("{file} (é)".into(), "Page {page} of {pages}".into(), "{bates}".into());
+    let mut d = edit::load(&b).unwrap();
+    running::header(&mut d, &info, &[0, 1], &h, "plan").unwrap();
+    let w = Watermark { text: "DRAFT".into(), behind: true, ..Default::default() };
+    running::watermark(&mut d, &info, &[0, 1, 2], &w).unwrap();
+    let mut img = image::RgbaImage::from_pixel(40, 20, image::Rgba([0, 90, 200, 255]));
+    for y in 0..20 { for x in 0..10 { img.put_pixel(x, y, image::Rgba([0, 0, 0, 0])); } }
+    let p = Watermark { picture: Some(("logo".into(), Arc::new(img))), angle: 0.0, wide: 50.0, opacity: 100.0, replace: false, ..w.clone() };
+    running::watermark(&mut d, &info, &[2], &p).unwrap();
+    let out = edit::save(&mut d).unwrap();
+    if let Ok(p) = std::env::var("FOLIO_SAMPLE") { std::fs::write(p + "-running.pdf", &out).unwrap(); }
+    let t = text(&out, 0);
+    for s in ["plan (é)", "Page 5 of 6", "ACME-000041", "DRAFT", "Hello Folio"] { assert!(t.contains(s), "{s}: {t}"); }
+    let t = text(&out, 1);
+    assert!(t.contains("Page 6 of 6") && t.contains("ACME-000042") && !text(&out, 2).contains("Page"), "{t}");
+    // Upright at the bottom of the turned page.
+    let out = Arc::new(out);
+    let c = chars(&out, 1);
+    let a = c.iter().find(|c| c.s == "A" && c.r[1] > 500.0).unwrap();
+    assert!((612.0 - a.r[3] - 28.0).abs() < 4.0 && a.r[0] > 650.0, "{:?}", a.r);
+    // The picture covers the middle half of the page, and its clear quarter on the left stays clear.
+    let mut d = edit::load(&sample(&["one"])).unwrap();
+    running::watermark(&mut d, &info, &[0], &p).unwrap();
+    let one = Arc::new(edit::save(&mut d).unwrap());
+    let ink = |r| dark_or_colored(&one, r);
+    assert!(ink([232.0, 323.0, 456.0, 469.0]) > 0.99, "{}", ink([232.0, 323.0, 456.0, 469.0]));
+    assert!(ink([140.0, 300.0, 226.0, 490.0]) == 0.0 && ink([462.0, 300.0, 600.0, 490.0]) == 0.0);
+    let read = |b: &[u8]| crate::links::read(b).running;
+    assert_eq!((read(&b), read(&out)), ([false, false], [true, true]));
+    // Added again, it replaces itself.
+    let mut d = edit::load(&out).unwrap();
+    running::header(&mut d, &info, &[0, 1], &Header { first: 1, ..h.clone() }, "plan").unwrap();
+    let t = text(&edit::save(&mut d).unwrap(), 0);
+    assert!(t.contains("Page 1 of 2") && !t.contains("Page 5"), "{t}");
+    // Taken away, and nothing of it stays in the file.
+    assert_eq!(running::remove(&mut d, &[0, 1, 2], Running::Header).unwrap(), 2);
+    assert_eq!(running::remove(&mut d, &[0, 1, 2], Running::Watermark).unwrap(), 3);
+    let clean = edit::save(&mut d).unwrap();
+    assert_eq!((read(&clean), text(&clean, 0).trim(), text(&clean, 1).trim()), ([false, false], "Hello Folio", "second"));
+    assert!(!unpacked(&clean).contains("DRAFT") && clean.len() < b.len() + 1500, "{} {}", clean.len(), b.len());
+    // Also after the text of the page was changed, which puts all of its content in one piece.
+    let l = crate::retype::sheet(&edit::load(&out).unwrap(), &out, 0).unwrap().lines().into_iter().find(|l| l.text.contains("Hello")).unwrap();
+    let c = crate::retype::Change { text: "Hello there", size: l.size, color: l.color, shift: [0.0; 2] };
+    let (b, _) = crate::retype::change(&out, 0, info[0].1, &l, &c).unwrap();
+    assert!(text(&b, 0).contains("DRAFT"));
+    let mut d = edit::load(&b).unwrap();
+    for k in [Running::Header, Running::Watermark] { running::remove(&mut d, &[0], k).unwrap(); }
+    assert_eq!(text(&edit::save(&mut d).unwrap(), 0).trim(), "Hello there");
+}
+
+#[test]
+fn numbering_in_the_window() {
+    let f = file("numbers", &["Hello Folio", "second page"]);
+    let mut r = Robot::new(f.clone());
+    r.app.show_panel(crate::ui::Panel::All);
+    r.press("Numbering");
+    r.press("Page numbers");
+    r.press("Add");
+    r.settle();
+    assert!(text(r.app.bytes.as_ref().unwrap(), 1).contains("Page 2 of 2"), "{}", r.app.msg);
+    r.press("Watermark");
+    r.press("Add");
+    r.settle();
+    assert!(text(r.app.bytes.as_ref().unwrap(), 0).contains("CONFIDENTIAL"));
+    for _ in 0..200 {
+        r.frame(vec![]);
+        if r.app.nav_ver == r.app.ver { break; }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    r.press("Watermark");
+    r.press("Remove from these pages");
+    r.settle();
+    let t = text(r.app.bytes.as_ref().unwrap(), 0);
+    assert!(!t.contains("CONFIDENTIAL") && t.contains("Page 1 of 2") && r.app.dialog.is_none(), "{t}");
+    std::fs::remove_file(f).unwrap();
+}
+
+#[test]
+fn booklets_and_posters() {
+    use crate::print::{BLANK, By, Layout, Poster};
+    assert_eq!(print::booklet(&[0, 1, 2, 3, 4, 5, 6, 7]), [[7, 0], [1, 6], [5, 2], [3, 4]]);
+    assert_eq!(print::booklet(&[0, 1, 2, 3, 4]), [[BLANK, 0], [1, BLANK], [BLANK, 2], [3, 4]]);
+    assert_eq!(print::booklet(&[9]), [[BLANK, 9], [BLANK, BLANK]]);
+    let b = cornered();
+    let pdf = engine::open(&b).unwrap();
+    let cache = hayro::RenderCache::new();
+    let one = Layout::default();
+    let paper = print::Paper { w: 600, h: 400, dpi: 72.0, full: (600.0, 400.0), from: (0.0, 0.0) };
+    let dark = |px: &[u8], w: usize| {
+        let v: Vec<(usize, usize)> = px.chunks(3).enumerate().filter(|c| c.1[0] < 50).map(|c| (c.0 % w, c.0 / w)).collect();
+        let (x, y) = (v.iter().map(|p| p.0), v.iter().map(|p| p.1));
+        (!v.is_empty()).then(|| [x.clone().min().unwrap(), y.clone().min().unwrap(), x.max().unwrap() + 1, y.max().unwrap() + 1])
+    };
+    // An empty place on the left leaves the page on the right.
+    let l = Layout { cols: 2, swap: false, turn: Turn::Landscape, ..one };
+    let r = dark(&print::compose(&pdf, &cache, &[BLANK, 0], &l, &paper), 600).unwrap();
+    assert!(r[0] > 300 && r[1] < 20, "{r:?}");
+    let f = dark(&print::compose(&pdf, &cache, &[BLANK, 0], &Layout { flip: true, ..l }, &paper), 600).unwrap();
+    assert_eq!(f, [600 - r[2], 400 - r[3], 600 - r[0], 400 - r[1]]);
+    // 200 by 300 points on 2 by 2 sheets of 200 by 300 points: twice the size, with the square on the first sheet only.
+    let paper = print::Paper { w: 200, h: 300, dpi: 72.0, full: (200.0, 300.0), from: (0.0, 0.0) };
+    let mut l = Layout { poster: Some(Poster { by: By::Sheets(2, 2), overlap: 0.0, marks: false }), ..one };
+    let sides = print::poster(&[0], &[(200.0, 300.0)], &l, (200.0, 300.0));
+    assert_eq!(sides, [[0, 0, 2, 2, 0], [0, 1, 2, 2, 0], [0, 2, 2, 2, 0], [0, 3, 2, 2, 0]]);
+    let ink: Vec<_> = sides.iter().map(|s| dark(&print::compose(&pdf, &cache, s, &l, &paper), 200)).collect();
+    assert_eq!(ink, [Some([0, 0, 80, 80]), None, None, None]);
+    // At an exact size, sheets share the overlap: 10 mm is 28 points.
+    l.poster = Some(Poster { by: By::Percent(600.0), overlap: 10.0, marks: true });
+    let sides = print::poster(&[0], &[(200.0, 300.0)], &l, (200.0, 300.0));
+    assert_eq!(sides[0][2..], [7, 7, 0]);
+    let at = |i: usize| print::compose(&pdf, &cache, &sides[i], &l, &paper);
+    let (a, b) = (at(0), at(1));
+    let column = |px: &[u8], x: usize| (30..270).map(|y| px[(y * 200 + x) * 3]).collect::<Vec<_>>();
+    // The last strip of one sheet is the first of the next.
+    assert_eq!(column(&a, 185), column(&b, 13));
+    // Marks are gray and at the same place of the picture.
+    assert!(a[(5 * 200 + 185) * 3] == 110 && b[(5 * 200 + 14) * 3] == 110, "{:?}", (180..190).map(|x| a[(5 * 200 + x) * 3]).collect::<Vec<_>>());
+    // A wide page needs fewer sheets if they lie on their side.
+    let l = Layout { poster: Some(Poster { by: By::Percent(100.0), overlap: 0.0, marks: false }), ..one };
+    assert_eq!(l.poster_grid((800.0, 280.0), (200.0, 300.0)), (4, 1, false));
+    assert_eq!(l.poster_grid((900.0, 190.0), (200.0, 300.0)), (3, 1, true));
+}
+
+#[test]
+fn booklet_in_the_dialog() {
+    let f = file("booklet", &["one", "two", "three", "four", "five"]);
+    let mut r = Robot::new(f.clone());
+    r.press("Print");
+    let ready = |r: &Robot| if let Some(dialogs::Dialog::Print(p)) = &r.app.dialog { !p.sizes.is_empty() } else { false };
+    if ready(&r) {
+        r.press("Booklet");
+        let Some(dialogs::Dialog::Print(p)) = &r.app.dialog else { panic!() };
+        assert!(p.mode == dialogs::Mode::Booklet && p.sides != dialogs::Sides::One && p.effective().per_side() == 2);
+        assert!(r.labels.iter().any(|l| l.0 == "5 pages on 2 sheets of paper"), "{:?}", r.labels);
+        r.press("Poster");
+        assert!(r.labels.iter().any(|l| l.0 == "5 pages on 5 sheets of paper") || r.labels.iter().any(|l| l.0 == "5 pages on 20 sheets of paper"), "{:?}", r.labels);
+        r.frame(vec![]);
+        assert!(r.labels.iter().any(|l| l.0 == "5 pages on 20 sheets of paper"));
+    }
+    r.press("Cancel");
+    std::fs::remove_file(f).unwrap();
+}
+
+/// Two versions with text and drawings.
+fn versions() -> (Arc<Vec<u8>>, Arc<Vec<u8>>) {
+    let make = |pages: &[(&str, &str)]| {
+        let mut d = edit::load(&sample(&pages.iter().map(|p| p.0).collect::<Vec<_>>())).unwrap();
+        for (i, id) in edit::pages(&d).into_iter().enumerate() {
+            let c = d.add_object(Stream::new(dictionary! {}, pages[i].1.as_bytes().to_vec()));
+            let mut all: Vec<Object> = d.get_page_contents(id).into_iter().map(Object::from).collect();
+            all.push(c.into());
+            d.get_dictionary_mut(id).unwrap().set("Contents", all);
+        }
+        Arc::new(edit::save(&mut d).unwrap())
+    };
+    let square = " 0.2 0.4 0.9 rg 100 300 80 80 re f";
+    let old = make(&[("The rent is 500 euro each month", ""), ("Signed by both sides today", square), ("Last page", square)]);
+    let new = make(&[("The rent is 650 euro each month", ""), ("Signed by both today", square), ("Something new", ""), ("Last page", " 0.2 0.4 0.9 rg 300 300 80 80 re f")]);
+    (old, new)
+}
+
+#[test]
+fn versions_are_compared() {
+    use crate::compare::{Kind::*, compare};
+    let (old, new) = versions();
+    let go = |a, b| compare(a, b, &AtomicUsize::new(0), &AtomicBool::new(false)).unwrap();
+    let c = go(&old, &new);
+    let got: Vec<_> = c.iter().map(|c| (c.kind, c.page, c.other, c.before.as_str(), c.now.as_str())).collect();
+    assert_eq!(got, [(Changed, 0, 0, "500", "650"), (Removed, 1, 1, "sides", ""), (Added, 2, 2, "", "Something new"), (Looks, 3, 2, "", ""), (Looks, 3, 2, "", "")]);
+    // The mark is on the changed word, and the squares are where they were drawn.
+    let r = c[0].r[0];
+    let g = chars(&new, 0);
+    let six = g.iter().find(|c| c.s == "6").unwrap().r;
+    assert!((r[0] - six[0]).abs() < 0.1 && r[2] - r[0] < 60.0, "{r:?} {six:?}");
+    for (i, x) in [(3, 100.0), (4, 300.0)] {
+        let r = c[i].r[0];
+        assert!((r[0] - x).abs() <= 8.0 && (r[2] - x - 80.0).abs() <= 8.0 && (r[1] - 412.0).abs() <= 8.0, "{r:?}");
+    }
+    assert!(go(&new, &new).is_empty());
+}
+
+#[test]
+fn compare_in_the_window() {
+    let (old, new) = versions();
+    let (f, g) = (file("new", &["x"]), file("old", &["x"]));
+    std::fs::write(&f, &new[..]).unwrap();
+    std::fs::write(&g, &old[..]).unwrap();
+    let mut r = Robot::new(f.clone());
+    r.app.compare_with(g.clone());
+    for _ in 0..500 {
+        r.frame(vec![]);
+        if r.app.work.is_none() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(r.app.msg, "5 differences");
+    r.icon("Next difference");
+    r.icon("Next difference");
+    for _ in 0..20 { r.frame(vec![]); }
+    assert_eq!((r.app.compared.as_ref().unwrap().at, r.app.cur), (Some(2), 2));
+    assert!(r.labels.iter().any(|l| l.0 == "Something new"));
+    std::fs::remove_file(f).unwrap();
+    std::fs::remove_file(g).unwrap();
+}
+
+/// Certificates are made in memory, and nothing is added to Windows.
+#[test]
+fn certificate_signatures() {
+    use crate::certify::{self, Look, Spot, State};
+    let made = certify::create("Ana \"Test\" O'Neil, GmbH", "pass 1").unwrap();
+    assert_eq!(certify::from_file(&made, "wrong").err().unwrap(), "This password is not right.");
+    assert!(certify::from_file(b"nonsense", "").is_err());
+    let id = certify::from_file(&made, "pass 1").unwrap();
+    assert_eq!((id.name.as_str(), id.issuer.as_str()), ("Ana \"Test\" O'Neil, GmbH", "Ana \"Test\" O'Neil, GmbH"));
+    let look = |page, spot| Look { page, spot, reason: "I agree (fully)".into(), place: "Dhaka".into(), picture: None };
+    let read = |b: &[u8]| certify::signed(&edit::load(b).unwrap(), b);
+    let mut d = edit::load(&linked()).unwrap();
+    edit::rotate(&mut d, 1, 90).unwrap();
+    let plain = edit::save(&mut d).unwrap();
+    let info = engine::page_info(&Arc::new(plain.clone())).unwrap();
+    assert!(read(&plain).is_empty());
+    let one = certify::sign(&plain, &info, &id, &look(1, Spot::Corner(true, true))).unwrap();
+    let s = read(&one);
+    assert_eq!((s.len(), s[0].state, s[0].whole, s[0].trusted), (1, State::Good, true, false));
+    assert!(s[0].name.starts_with("Ana") && s[0].reason == "I agree (fully)" && s[0].when.len() == 16, "{s:?}");
+    assert!(text(&one, 1).contains("Digitally signed by") && text(&one, 1).contains("I agree (fully)"));
+    // The links and bookmarks are still there.
+    let n = crate::links::read(&one);
+    assert_eq!((n.marks.len(), n.links[&0].len(), n.signed.len()), (3, 4, 1));
+    // One letter changed anywhere breaks it.
+    let mut bad = one.clone();
+    let at = bad.windows(5).position(|w| w == b"Part)" || w == b"/Page").unwrap();
+    bad[at + 1] ^= 1;
+    assert!(Document::load_mem(&bad).is_err() || read(&bad).iter().all(|s| s.state == State::Broken));
+    // A second person signs, and both are valid.
+    let other = certify::from_file(&certify::create("Second", "x").unwrap(), "x").unwrap();
+    let two = certify::sign(&one, &info, &other, &look(0, Spot::Hidden)).unwrap();
+    assert!(two.starts_with(&one));
+    let s = read(&two);
+    assert_eq!(s.iter().map(|s| (s.state, s.whole)).collect::<Vec<_>>(), [(State::Good, false), (State::Good, true)]);
+    assert!(s[0].about(false).1.contains("added to before the next signature") && s[1].about(true).1.starts_with("Unchanged since signing."));
+    // Something added later is noticed, and so is a rewritten file.
+    let mut more = one.clone();
+    more.extend(b"\n% more\n");
+    assert_eq!(read(&more).iter().map(|s| (s.state, s.whole)).collect::<Vec<_>>(), [(State::Good, false)]);
+    let mut d = edit::load(&one).unwrap();
+    edit::rotate(&mut d, 0, 90).unwrap();
+    assert_eq!(read(&edit::save(&mut d).unwrap())[0].state, State::Broken);
+    // In an empty field of a form.
+    let mut d = edit::load(&sample(&["Contract"])).unwrap();
+    let page = edit::pages(&d)[0];
+    let f = d.add_object(dictionary! { "Type" => "Annot", "Subtype" => "Widget", "FT" => "Sig", "T" => Object::string_literal("Buyer"), "Rect" => vec![100.into(), 100.into(), 300.into(), 160.into()], "P" => page });
+    d.get_dictionary_mut(page).unwrap().set("Annots", vec![f.into()]);
+    d.catalog_mut().unwrap().set("AcroForm", dictionary! { "Fields" => vec![f.into()] });
+    let b = edit::save(&mut d).unwrap();
+    let info = engine::page_info(&Arc::new(b.clone())).unwrap();
+    let mut pic = image::RgbaImage::new(60, 20);
+    for x in 5..55 { pic.put_pixel(x, 10, image::Rgba([10, 30, 160, 255])); }
+    let b = certify::sign(&b, &info, &id, &Look { picture: Some(&pic), ..look(0, Spot::Field(0, crate::links::read(&b).fields[&0][0].id)) }).unwrap();
+    assert!(read(&b)[0].state == State::Good && crate::links::read(&b).fields.is_empty());
+    let d = edit::load(&b).unwrap();
+    assert_eq!(d.get_dictionary(edit::pages(&d)[0]).unwrap().get(b"Annots").unwrap().as_array().unwrap().len(), 1);
+    if let Ok(p) = std::env::var("FOLIO_SAMPLE") {
+        std::fs::write(p.clone() + "-signed.pdf", &two).unwrap();
+        std::fs::write(p.clone() + "-field.pdf", &b).unwrap();
+        std::fs::write(p + "-id.pfx", &made).unwrap();
+    }
+}
+
+#[test]
+fn sign_in_the_window() {
+    use crate::certify::{Certify, State};
+    let f = file("sign", &["Hello Folio"]);
+    let p = std::env::temp_dir().join(format!("folio-test-{}.pfx", run()));
+    std::fs::write(&p, crate::certify::create("Robot", "word").unwrap()).unwrap();
+    let mut r = Robot::new(f.clone());
+    let wait = |r: &mut Robot| for i in 0..600 { r.frame(vec![]); std::thread::sleep(std::time::Duration::from_millis(5)); if i > 5 && r.app.nav_ver == r.app.ver { break; } };
+    wait(&mut r);
+    r.app.show_panel(crate::ui::Panel::Sign);
+    r.press("Sign with a certificate…");
+    // Only the test's own certificate is used, never one of this computer.
+    let mut c = Certify { ids: vec![], at: 0, spot: crate::certify::Spot::Corner(true, true), reason: String::new(), place: String::new(), drawn: false, file: Some((p.clone(), "word".into())), new: None, error: String::new() };
+    c.add_file();
+    assert!(c.error.is_empty() && c.ids.len() == 1, "{}", c.error);
+    r.app.dialog = Some(dialogs::Dialog::Certify(Box::new(c)));
+    for _ in 0..3 { r.frame(vec![]); }
+    let at = r.labels.iter().rev().find(|l| l.0 == "Sign").unwrap().1;
+    r.click(at);
+    assert!(r.app.msg.starts_with("Signed as Robot"), "{}", r.app.msg);
+    wait(&mut r);
+    assert!(r.app.nav.signed.len() == 1 && r.app.nav.signed[0].state == State::Good);
+    r.key(egui::Key::S, egui::Modifiers::COMMAND);
+    let b = std::fs::read(&f).unwrap();
+    assert_eq!(crate::links::read(&b).signed[0].state, State::Good);
+    // A later change is pointed out.
+    r.key(egui::Key::R, Default::default());
+    r.drag(r.at(100.0, 200.0), r.at(200.0, 260.0));
+    assert!(r.app.msg.contains("makes the signature"), "{}", r.app.msg);
+    for f in [f, p] { std::fs::remove_file(f).unwrap(); }
+}
+
+/// Ask the window to close, as its cross does. True if it does so.
+fn shut(r: &mut Robot) -> bool {
+    r.time += 0.05;
+    let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 800.0))), time: Some(r.time), ..Default::default() };
+    input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    let app = &mut r.app;
+    let out = r.ctx.run_ui(input, |ui| app.draw(ui));
+    !out.viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::CancelClose))
+}
+
+#[test]
+fn tabs_keep_documents_apart() {
+    let (f, g, h) = (file("tab-a", &["Alpha", "Two", "Three"]), file("tab-b", &["Beta"]), file("tab-c", &["Gamma"]));
+    let mut r = Robot::new(f.clone());
+    assert!(r.noted("tab 1").is_none());
+    (r.app.goto, r.app.goto_y) = (Some(1), 100.0);
+    for _ in 0..30 { r.frame(vec![]); }
+    // The second is in front, and the third has not been read yet.
+    r.app.request_open(vec![g.clone(), h.clone()]);
+    r.settle();
+    assert!(r.noted("tab 3").is_some() && r.app.path.as_ref() == Some(&g) && r.app.pages.len() == 1);
+    r.key(egui::Key::R, Default::default());
+    r.drag(r.at(100.0, 200.0), r.at(200.0, 260.0));
+    assert!(r.annots() == 1 && r.app.dirty);
+    // Back to the first one, which is where it was left and has nothing to undo.
+    let to = |r: &mut Robot, n: usize| { let at = r.noted(&format!("tab {n}")).unwrap(); r.click(at.left_center() + egui::vec2(20.0, 0.0)); for _ in 0..20 { r.frame(vec![]); } };
+    to(&mut r, 1);
+    assert!(r.app.path.as_ref() == Some(&f) && r.app.undo.is_empty() && !r.app.dirty);
+    assert!(r.app.cur == 1 && (r.app.top - 100.0).abs() < 2.0, "{} {}", r.app.cur, r.app.top);
+    // Opening a file again goes to its tab.
+    r.app.request_open(vec![g.clone()]);
+    r.settle();
+    assert!(r.app.path.as_ref() == Some(&g) && r.annots() == 1);
+    r.key(egui::Key::Tab, egui::Modifiers::COMMAND);
+    r.settle();
+    assert_eq!(r.app.path.as_ref(), Some(&h));
+    // Dragging a tab changes the order, and the same one stays in front.
+    let (a, b) = (r.noted("tab 3").unwrap().center(), r.noted("tab 1").unwrap().center());
+    r.drag(a, b);
+    assert_eq!(r.app.path.as_ref(), Some(&h));
+    to(&mut r, 2);
+    assert_eq!(r.app.path.as_ref(), Some(&f));
+    // Closing one without changes, and an empty tab.
+    r.key(egui::Key::W, egui::Modifiers::COMMAND);
+    r.settle();
+    assert_eq!(r.app.path.as_ref(), Some(&g));
+    r.key(egui::Key::T, egui::Modifiers::COMMAND);
+    r.frame(vec![]);
+    assert!(r.app.bytes.is_none() && r.noted("tab 3").is_some());
+    // A file that cannot be opened leaves no tab behind, only a message.
+    let bad = file("tab-bad", &["x"]);
+    std::fs::write(&bad, b"not a PDF").unwrap();
+    to(&mut r, 1);
+    r.app.request_open(vec![bad.clone()]);
+    for _ in 0..3 { r.frame(vec![]); }
+    assert!(r.app.path.as_ref() == Some(&h) && r.app.msg.contains("Could not open"), "{}", r.app.msg);
+    // The window asks about the changed one, wherever it is.
+    assert!(!shut(&mut r));
+    for _ in 0..3 { r.frame(vec![]); }
+    assert_eq!(r.app.path.as_ref(), Some(&g));
+    r.press("Cancel");
+    assert!(!shut(&mut r));
+    r.press("Save");
+    assert!(shut(&mut r));
+    assert_eq!(crate::notes::read(&edit::load(&std::fs::read(&g).unwrap()).unwrap()).len(), 1);
+    for p in [f, g, h, bad] { std::fs::remove_file(p).unwrap(); }
+}
+
+#[test]
+fn closing_a_changed_tab() {
+    let (f, g) = (file("close-a", &["Alpha"]), file("close-b", &["Beta"]));
+    let mut r = Robot::new(f.clone());
+    r.app.request_open(vec![g.clone()]);
+    r.settle();
+    r.key(egui::Key::R, Default::default());
+    r.drag(r.at(100.0, 200.0), r.at(200.0, 260.0));
+    r.key(egui::Key::W, egui::Modifiers::COMMAND);
+    // Keys do nothing to the document while the question is there.
+    r.key(egui::Key::Z, egui::Modifiers::COMMAND);
+    assert!(r.app.dirty && r.annots() == 1);
+    r.press("Don't save");
+    r.settle();
+    assert_eq!(r.app.path.as_ref(), Some(&f));
+    // The last tab becomes an empty one.
+    r.key(egui::Key::W, egui::Modifiers::COMMAND);
+    r.frame(vec![]);
+    assert!(r.app.bytes.is_none() && shut(&mut r));
+    for p in [f, g] { std::fs::remove_file(p).unwrap(); }
+}
+
+#[test]
+fn handing_files_to_an_open_window() {
+    use crate::tabs::call;
+    let name = format!(r"\\.\pipe\folio-test-{}", run());
+    let files = vec![PathBuf::from(r"C:\a b\Übung 1.pdf"), PathBuf::from(r"C:\two.pdf")];
+    assert!(!call::hand_over(&name, &files));
+    let first = call::answer(&name, &files).unwrap().unwrap();
+    // Nobody else becomes the first window.
+    assert!(call::ear(&name, true).is_none());
+    let rx = first.listen(|| ());
+    // Many at the same moment, as when several files are opened from a folder.
+    let all: Vec<_> = (0..12).map(|i| { let n = name.clone(); std::thread::spawn(move || call::answer(&n, &[PathBuf::from(format!(r"C:\{i}.pdf"))]).is_err()) }).collect();
+    assert!(all.into_iter().all(|t| t.join().unwrap()));
+    let mut got: Vec<_> = (0..12).flat_map(|_| rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap()).collect();
+    got.sort();
+    got.dedup();
+    assert_eq!(got.len(), 12);
+    assert!(call::hand_over(&name, &files));
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), files);
+}
+
+/// Pictures of the newer parts of the window, to look at. Set FOLIO_SAMPLE to where they should go.
+#[test]
+#[ignore]
+fn look_at_the_window() {
+    use crate::{dialogs::Dialog, ui::Panel};
+    let (old, new) = versions();
+    let (f, g) = (file("look-contract", &["x"]), file("look-old", &["x"]));
+    std::fs::write(&f, &new[..]).unwrap();
+    std::fs::write(&g, &old[..]).unwrap();
+    let mut r = Robot::new(f.clone());
+    r.app.request_open(vec![g.clone()]);
+    r.settle();
+    r.key(egui::Key::Tab, egui::Modifiers::COMMAND);
+    r.settle();
+    r.ctx.set_theme(egui::Theme::Light);
+    r.app.show_panel(Panel::Sign);
+    r.app.ask_certify();
+    if let Some(Dialog::Certify(c)) = &mut r.app.dialog {
+        // Names of this computer's own certificates do not belong in a picture.
+        c.ids = vec![crate::certify::from_file(&crate::certify::create("Robot", "x").unwrap(), "x").unwrap()];
+    }
+    r.picture("certify");
+    r.press("Make one…");
+    r.picture("make");
+    r.app.dialog = None;
+    r.app.open_header();
+    r.picture("header");
+    r.press("Bates numbers");
+    r.picture("bates");
+    r.size = Some(egui::vec2(760.0, 420.0));
+    r.picture("low");
+    r.size = None;
+    r.app.dialog = None;
+    r.app.ask_protect();
+    r.picture("protect");
+    r.app.dialog = None;
+    r.app.ask_print();
+    r.press("Booklet");
+    r.picture("booklet");
+    r.press("Poster");
+    r.picture("poster");
+    r.app.dialog = None;
+    r.app.compare_with(g.clone());
+    for _ in 0..300 {
+        r.frame(vec![]);
+        if r.app.work.is_none() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    r.settle();
+    r.picture("compare");
+    r.icon("Night mode");
+    r.settle();
+    for _ in 0..3 { r.icon("Next difference"); }
+    for _ in 0..40 { r.frame(vec![]); std::thread::sleep(std::time::Duration::from_millis(5)); }
+    r.picture("compare-night");
+    for p in [f, g] { std::fs::remove_file(p).unwrap(); }
+}
+
+/// Sign real files, given in FOLIO_FILES and separated by semicolons. The signed copies go next to FOLIO_SAMPLE.
+#[test]
+#[ignore]
+fn certify_given_files() {
+    use crate::certify::{self, Look, Spot, State};
+    let id = certify::from_file(&certify::create("Robot", "x").unwrap(), "x").unwrap();
+    for f in std::env::var("FOLIO_FILES").unwrap().split(';') {
+        let b = std::fs::read(f).unwrap();
+        let info = engine::page_info(&Arc::new(b.clone())).unwrap();
+        let t = std::time::Instant::now();
+        let look = |s| Look { page: info.len() - 1, spot: s, reason: String::new(), place: String::new(), picture: None };
+        let one = certify::sign(&b, &info, &id, &look(Spot::Corner(true, true))).unwrap();
+        let two = certify::sign(&one, &info, &id, &look(Spot::Corner(false, true))).unwrap();
+        let s = certify::signed(&edit::load(&two).unwrap(), &two);
+        assert!(s.len() == 2 && s.iter().all(|s| s.state == State::Good) && s[1].whole, "{f}: {s:?}");
+        assert_eq!(engine::page_info(&Arc::new(two.clone())).unwrap().len(), info.len());
+        let name = PathBuf::from(f).file_name().unwrap().to_string_lossy().into_owned();
+        println!("{name}: {} pages, {} KB, signed twice in {:?}", info.len(), two.len() / 1024, t.elapsed());
+        std::fs::write(format!("{}-certified-{name}", std::env::var("FOLIO_SAMPLE").unwrap()), two).unwrap();
+    }
+}
+
+/// Compare real files: pairs in FOLIO_FILES, all separated by semicolons.
+#[test]
+#[ignore]
+fn compare_given_files() {
+    let all: Vec<_> = std::env::var("FOLIO_FILES").unwrap().split(';').map(PathBuf::from).collect();
+    for p in all.chunks(2) {
+        let t = std::time::Instant::now();
+        let [a, b] = [0, 1].map(|i| Arc::new(std::fs::read(&p[i]).unwrap()));
+        let c = crate::compare::compare(&a, &b, &AtomicUsize::new(0), &AtomicBool::new(false)).unwrap();
+        println!("{:?} and {:?}: {} differences in {:?}", p[0].file_name().unwrap(), p[1].file_name().unwrap(), c.len(), t.elapsed());
+        for c in c.iter().take(6) { println!("  {:?} page {} before {:?} now {:?}", c.kind, c.page + 1, c.before.chars().take(60).collect::<String>(), c.now.chars().take(60).collect::<String>()); }
+    }
+}
+
+/// The text of each file in FOLIO_FILES, written next to it, to compare with other programs.
+#[test]
+#[ignore]
+fn text_of_given_files() {
+    for f in std::env::var("FOLIO_FILES").unwrap().split(';') {
+        let b = Arc::new(std::fs::read(f).unwrap());
+        let n = engine::page_info(&b).unwrap().len();
+        std::fs::write(format!("{f}.txt"), (0..n).map(|p| text(&b, p) + "
+").collect::<String>()).unwrap();
+    }
+}
+
+/// Letters narrower than usual, with the small spaces of justified text that some programs write.
+#[test]
+fn small_spaces_are_seen() {
+    let page = |width: i64| {
+        let mut d = edit::load(&page_of("BT /F1 10 Tf 50 700 Td [(this) -222 (section)] TJ ET")).unwrap();
+        let fonts: Vec<_> = d.objects.iter().filter(|(_, o)| o.as_dict().is_ok_and(|x| x.get(b"BaseFont").is_ok())).map(|(id, _)| *id).collect();
+        for id in fonts {
+            let f = d.get_dictionary_mut(id).unwrap();
+            f.set("FirstChar", 32);
+            f.set("LastChar", 126);
+            f.set("Widths", vec![Object::from(width); 95]);
+        }
+        edit::save(&mut d).unwrap()
+    };
+    assert_eq!(text(&page(390), 0).trim(), "this section");
+    assert_eq!(text(&page(600), 0).trim(), "this section");
 }

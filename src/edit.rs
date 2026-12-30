@@ -134,6 +134,16 @@ pub enum Mark {
     Rect([f32; 4], f32),
     Cover([f32; 4]),
     Text([f32; 2], String, f32),
+    Underline(Vec<[f32; 4]>),
+    Strike(Vec<[f32; 4]>),
+    /// A sticky note with its top left corner here.
+    Note([f32; 2], String),
+    /// The middle of the stamp, its word, and a small line below it.
+    Stamp([f32; 2], String, String),
+    /// A measured line and its length in words.
+    Distance([f32; 2], [f32; 2], String),
+    /// A measured outline and its size in words.
+    Area(Vec<[f32; 2]>, String),
 }
 
 /// Add recognized words as invisible text, so a scan can be searched and copied.
@@ -192,6 +202,11 @@ pub fn text_layer(d: &mut Document, n: usize, to_screen: Affine, words: &[crate:
     Ok(lost)
 }
 
+/// One of the fonts every PDF program has.
+pub fn helvetica(kind: &str) -> Dictionary {
+    dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => format!("Helvetica{kind}").as_str(), "Encoding" => "WinAnsiEncoding" }
+}
+
 /// The byte of a character in the Windows Western European set.
 pub fn ansi(c: char) -> Option<u8> {
     Some(match c {
@@ -210,7 +225,7 @@ pub fn ansi(c: char) -> Option<u8> {
     })
 }
 
-fn escape(s: &str) -> Vec<u8> {
+pub fn escape(s: &str) -> Vec<u8> {
     let mut v = Vec::new();
     for c in s.chars() {
         let b = ansi(c).unwrap_or(b'?');
@@ -245,7 +260,107 @@ pub fn mark(d: &mut Document, n: usize, to_screen: Affine, m: &Mark, col: [f32; 
             q[0].x, q[0].y, q[1].x, q[1].y, q[3].x, q[3].y, q[2].x, q[2].y
         )
     };
+    // Text that reads level on the screen, whatever the rotation of the page.
+    let o = pt(0.0, 0.0);
+    let (u, v) = (pt(1.0, 0.0) - o, pt(0.0, -1.0) - o);
+    let words = |x: f32, y: f32, font: &str, size: f32, s: &str| {
+        let p = pt(x, y);
+        let mut c = format!("BT /{font} {size:.2} Tf {:.4} {:.4} {:.4} {:.4} {:.2} {:.2} Tm (", u.x, u.y, v.x, v.y, p.x, p.y).into_bytes();
+        c.extend(escape(s));
+        c.extend(b") Tj ET ");
+        c
+    };
+    // A label on a white plate with its middle here, and the plate's corners.
+    let label = |x: f32, y: f32, s: &str| {
+        let (size, w) = (9.0f32, crate::engine::width(s) as f32 * 9.0);
+        let plate = quad(&[x - w / 2.0 - 3.0, y - size * 0.7, x + w / 2.0 + 3.0, y + size * 0.7]);
+        let mut c = format!("1 1 1 rg {}f {r} {g} {b} rg ", path(&plate)).into_bytes();
+        c.extend(words(x - w / 2.0, y + size * 0.34, "F", size, s));
+        (c, plate)
+    };
     let subtype = match m {
+        Mark::Underline(rs) | Mark::Strike(rs) => {
+            let under = matches!(m, Mark::Underline(_));
+            let mut qp: Vec<Object> = vec![];
+            for q in rs {
+                let h = q[3] - q[1];
+                let y = if under { q[3] - h * 0.08 } else { q[1] + h * 0.56 };
+                let w = (h * 0.06).clamp(0.5, 3.0);
+                let (a, z) = (pt(q[0], y), pt(q[2], y));
+                c.extend(format!("{r} {g} {b} RG {w:.2} w {:.2} {:.2} m {:.2} {:.2} l S ", a.x, a.y, z.x, z.y).bytes());
+                let q = quad(q);
+                q.iter().for_each(|p| grow(*p, w as f64));
+                qp.extend(q.iter().flat_map(|p| [(p.x as f32).into(), (p.y as f32).into()]));
+            }
+            extra.set("QuadPoints", qp);
+            if under { "Underline" } else { "StrikeOut" }
+        }
+        Mark::Note(at, s) => {
+            let [x, y] = *at;
+            quad(&[x, y, x + 20.0, y + 20.0]).iter().for_each(|p| grow(*p, 0.0));
+            let p = |x1: f32, y1: f32| { let p = pt(x + x1, y + y1); format!("{:.2} {:.2}", p.x, p.y) };
+            c.extend(format!("{r} {g} {b} rg 0.25 0.25 0.25 RG 0.8 w 1 j {} m {} l {} l {} l {} l {} l {} l b ", p(1.5, 2.0), p(18.5, 2.0), p(18.5, 14.0), p(10.0, 14.0), p(6.0, 18.5), p(6.0, 14.0), p(1.5, 14.0)).bytes());
+            c.extend(format!("{} m {} l {} m {} l S", p(5.0, 6.0), p(15.0, 6.0), p(5.0, 10.0), p(12.0, 10.0)).bytes());
+            extra.set("Contents", lopdf::text_string(s));
+            extra.set("Name", "Comment");
+            "Text"
+        }
+        Mark::Stamp(at, s, below) => {
+            let (size, small) = (20.0f32, 9.0f32);
+            // Bold letters are a little wider than the usual ones.
+            let (w1, w2) = (crate::engine::width(s) as f32 * size * 1.07, crate::engine::width(below) as f32 * small);
+            let (w, h) = (w1.max(w2) + 20.0, if below.is_empty() { 32.0 } else { 44.0 });
+            let (x, y) = (at[0] - w / 2.0, at[1] - h / 2.0);
+            let q = quad(&[x + 1.5, y + 1.5, x + w - 1.5, y + h - 1.5]);
+            quad(&[x, y, x + w, y + h]).iter().for_each(|p| grow(*p, 0.0));
+            c.extend(format!("{r} {g} {b} RG {r} {g} {b} rg 2.4 w 1 j {}S ", path(&q)).bytes());
+            c.extend(words(at[0] - w1 / 2.0, y + 23.5, "B", size, s));
+            if !below.is_empty() { c.extend(words(at[0] - w2 / 2.0, y + 36.5, "F", small, below)); }
+            extra.set("Contents", lopdf::text_string(&format!("{s} {below}").trim_end().to_string()));
+            "Stamp"
+        }
+        Mark::Distance(a, z, s) => {
+            let (x, y) = (z[0] - a[0], z[1] - a[1]);
+            let long = x.hypot(y).max(0.01);
+            // Short bars across both ends.
+            let (nx, ny) = (-y / long * 5.0, x / long * 5.0);
+            c.extend(format!("{r} {g} {b} RG 1.2 w ").bytes());
+            for (p, q) in [(*a, *z), ([a[0] - nx, a[1] - ny], [a[0] + nx, a[1] + ny]), ([z[0] - nx, z[1] - ny], [z[0] + nx, z[1] + ny])] {
+                let (p, q) = (pt(p[0], p[1]), pt(q[0], q[1]));
+                grow(p, 1.0);
+                grow(q, 1.0);
+                c.extend(format!("{:.2} {:.2} m {:.2} {:.2} l S ", p.x, p.y, q.x, q.y).bytes());
+            }
+            let (l, plate) = label((a[0] + z[0]) / 2.0, (a[1] + z[1]) / 2.0, s);
+            c.extend(l);
+            plate.iter().for_each(|p| grow(*p, 0.5));
+            let (p, q) = (pt(a[0], a[1]), pt(z[0], z[1]));
+            extra.set("L", [p.x, p.y, q.x, q.y].map(|v| Object::from(v as f32)).to_vec());
+            extra.set("LE", vec![Object::from("Butt"), Object::from("Butt")]);
+            extra.set("IT", "LineDimension");
+            extra.set("Contents", lopdf::text_string(s));
+            "Line"
+        }
+        Mark::Area(ps, s) => {
+            if ps.len() < 3 { return Err("An area needs three points or more.".into()); }
+            c.extend(format!("{r} {g} {b} RG 1.2 w 1 j ").bytes());
+            let mut all: Vec<Object> = vec![];
+            for (i, p) in ps.iter().enumerate() {
+                let p = pt(p[0], p[1]);
+                grow(p, 1.5);
+                c.extend(format!("{:.2} {:.2} {} ", p.x, p.y, if i == 0 { "m" } else { "l" }).bytes());
+                all.extend([Object::from(p.x as f32), Object::from(p.y as f32)]);
+            }
+            c.extend(b"s ");
+            let n = ps.len() as f32;
+            let (l, plate) = label(ps.iter().map(|p| p[0]).sum::<f32>() / n, ps.iter().map(|p| p[1]).sum::<f32>() / n, s);
+            c.extend(l);
+            plate.iter().for_each(|p| grow(*p, 0.5));
+            extra.set("Vertices", all);
+            extra.set("IT", "PolygonDimension");
+            extra.set("Contents", lopdf::text_string(s));
+            "Polygon"
+        }
         Mark::Highlight(rs) => {
             c.extend(format!("/G gs {r} {g} {b} rg ").bytes());
             let mut qp: Vec<Object> = vec![];
@@ -285,8 +400,6 @@ pub fn mark(d: &mut Document, n: usize, to_screen: Affine, m: &Mark, col: [f32; 
             "Square"
         }
         Mark::Text(at, s, size) => {
-            let o = pt(0.0, 0.0);
-            let (u, v) = (pt(1.0, 0.0) - o, pt(0.0, -1.0) - o);
             c.extend(format!("BT /F {size} Tf {r} {g} {b} rg ").bytes());
             for (i, line) in s.lines().enumerate() {
                 let y = at[1] + size * (1.0 + 1.2 * i as f32);
@@ -314,9 +427,7 @@ pub fn mark(d: &mut Document, n: usize, to_screen: Affine, m: &Mark, col: [f32; 
             "Type" => "XObject", "Subtype" => "Form", "BBox" => rect.clone(),
             "Resources" => dictionary! {
                 "ExtGState" => dictionary! { "G" => dictionary! { "BM" => "Multiply" } },
-                "Font" => dictionary! { "F" => dictionary! {
-                    "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
-                    "Encoding" => "WinAnsiEncoding" } },
+                "Font" => dictionary! { "F" => helvetica(""), "B" => helvetica("-Bold") },
             },
         },
         c,

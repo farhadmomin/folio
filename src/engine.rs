@@ -50,6 +50,8 @@ pub struct Shared {
     pub ver: u64,
     pub bytes: Option<Arc<Vec<u8>>>,
     pub jobs: VecDeque<Job>,
+    /// The document is closed, so nobody waits for its pages.
+    pub over: bool,
 }
 
 pub type Queue = Arc<(Mutex<Shared>, Condvar)>;
@@ -80,6 +82,19 @@ pub fn raster<'a>(p: &'a Page<'a>, cache: &RenderCache<'a>, scale: f32) -> (usiz
     let pm = hayro::render(p, cache, &InterpreterSettings::default(), &RenderSettings::default(), &px);
     // The page is drawn on opaque white, so every alpha value is 255.
     (pm.width() as usize, pm.height() as usize, pm.data_as_u8_slice().to_vec())
+}
+
+/// Draw only a part of a page on white. `from` is its top left corner, in pixels of the whole page.
+pub fn part<'a>(p: &'a Page<'a>, cache: &RenderCache<'a>, scale: f32, from: [f32; 2], w: usize, h: usize) -> Vec<u8> {
+    use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
+    let mut ctx = RenderContext::new(w as u16, h as u16);
+    let t = Affine::translate((-from[0] as f64, -from[1] as f64)) * Affine::scale(scale as f64) * p.initial_transform(true).to_kurbo();
+    hayro::render_into(p, cache, &InterpreterSettings::default(), &RenderSettings::default(), &mut ctx, t);
+    ctx.flush();
+    let mut pm = Pixmap::new(w as u16, h as u16);
+    let white = TargetInit::Clear(hayro::vello_cpu::color::palette::css::WHITE);
+    ctx.render_with(&mut pm, &mut Resources::default(), RasterizerSettings { target_init: white, ..Default::default() });
+    pm.data_as_u8_slice().to_vec()
 }
 
 /// One drawn outline.
@@ -208,6 +223,7 @@ pub fn worker(q: Queue, tx: Sender<Out>, ctx: egui::Context) {
         let (ver, bytes) = {
             let mut g = q.0.lock().unwrap();
             while g.bytes.is_none() || g.jobs.is_empty() {
+                if g.over { return; }
                 g = q.1.wait(g).unwrap();
             }
             (g.ver, g.bytes.clone().unwrap())
@@ -221,6 +237,7 @@ pub fn worker(q: Queue, tx: Sender<Out>, ctx: egui::Context) {
             let job = {
                 let mut g = q.0.lock().unwrap();
                 loop {
+                    if g.over { return; }
                     if g.ver != ver {
                         break None;
                     }
@@ -263,6 +280,8 @@ struct Placed {
     along: Vec2,
     em: f64,
     up: Vec2,
+    /// The width of the letter in its font, in ems.
+    wide: Option<f64>,
 }
 
 /// Collects the position of each glyph instead of drawing it, and of lines and pictures on request.
@@ -307,14 +326,16 @@ impl TextDevice {
         let mut out: Vec<Ch> = Vec::with_capacity(self.glyphs.len());
         for (i, g) in self.glyphs.iter().enumerate() {
             let fs = g.up.hypot();
-            let est = width(&g.s) * g.em;
+            // Without that width, common letter shapes tell enough.
+            let (part, least) = g.wide.map_or((width(&g.s), 0.2), |w| (w, 0.16));
+            let est = part * g.em;
             let next = self.glyphs.get(i + 1);
             // Distance to the next glyph if it continues this line, whatever the page rotation.
             let gap = next.map(|n| n.at - g.at).and_then(|d| {
                 let ahead = d.dot(g.along);
                 (ahead > 0.0 && d.cross(g.along).abs() < fs * 0.3).then_some(ahead)
             });
-            let spaced = gap.is_none_or(|d| d > est + g.em * 0.2);
+            let spaced = gap.is_none_or(|d| d > est + g.em * least);
             let w = if spaced { est } else { gap.unwrap_or(est) };
             let area = |from: f64, to: f64| {
                 let (a, b) = (g.at + g.up * 0.8 + g.along * from, g.at - g.up * 0.22 + g.along * to);
@@ -340,13 +361,15 @@ impl<'a> Device<'a> for TextDevice {
                 hayro_cmap::BfString::Char(c) => c.to_string(),
                 hayro_cmap::BfString::String(s) => s,
             };
+            let wide = if let hayro::hayro_interpret::font::Glyph::Outline(o) = &**g { o.advance_width() } else { None };
+            let wide = wide.map(|w| w as f64 / 1000.0).filter(|w| (0.05..3.0).contains(w));
             let m = props.transform * g.transform();
             let at = m * Point::ZERO;
             let (along, up) = (m * Point::new(1000.0, 0.0) - at, m * Point::new(0.0, 1000.0) - at);
             let size = up.hypot();
             if along.hypot() > 0.0 && size > 0.0 {
                 let up = up * (size.clamp(1.0, 500.0) / size);
-                self.glyphs.push(Placed { s, at, em: along.hypot().clamp(0.5, 1000.0), along: along.normalize(), up });
+                self.glyphs.push(Placed { s, at, em: along.hypot().clamp(0.5, 1000.0), along: along.normalize(), up, wide });
             }
         }
     }

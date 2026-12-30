@@ -1,8 +1,8 @@
 //! The print, text recognition and convert dialogs, and the work they start.
 use crate::convert::{self, To};
 use crate::pick::{From, Pick, Subset};
-use crate::print::{Order, Scale, Turn};
-use crate::{Bytes, Folio, edit, engine, icons, ocr, print, word};
+use crate::print::{By, Order, Poster, Scale, Turn};
+use crate::{Bytes, Folio, edit, engine, icons, ocr, print, running, running::Kind as Running, word};
 use eframe::egui::{self, RichText};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -13,7 +13,17 @@ use std::sync::mpsc::{Receiver, channel};
 #[derive(Clone, Copy, PartialEq)]
 pub enum Sides {
     One,
+    /// The printer turns the paper by itself, on its long or short edge.
+    Long,
+    Short,
     ByHand,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode {
+    Usual,
+    Booklet,
+    Poster,
 }
 
 /// What the preview was drawn from.
@@ -39,6 +49,14 @@ pub struct PrintUi {
     custom: bool,
     percent: f32,
     pub sides: Sides,
+    pub mode: Mode,
+    /// A booklet bound on the right.
+    right: bool,
+    poster: Poster,
+    /// The printer can turn the paper.
+    two_sided: bool,
+    /// The printable area in points.
+    area: (f32, f32),
     fine: bool,
     /// The sheet in the preview.
     pub sheet: usize,
@@ -63,6 +81,11 @@ impl PrintUi {
             custom: false,
             percent: 100.0,
             sides: Sides::One,
+            mode: Mode::Usual,
+            right: false,
+            poster: Poster { by: By::Sheets(2, 2), overlap: 10.0, marks: true },
+            two_sided: false,
+            area: (559.0, 806.0),
             fine: true,
             sheet: 0,
             seen: None,
@@ -77,14 +100,54 @@ impl PrintUi {
     fn printer_changed(&mut self) {
         let Some(p) = self.printers.get(self.at) else { return };
         self.sizes = print::sizes(p);
+        self.two_sided = print::two_sided(p);
         self.adopt(print::settings(p, None, false));
         self.layout.turn = Turn::Auto;
     }
 
     fn adopt(&mut self, s: Option<print::Settings>) {
         self.paper = s.as_ref().map_or(0, |s| s.paper());
+        if let Some(a) = self.printers.get(self.at).and_then(|p| print::area(p, s.as_ref())) { self.area = a; }
+        // The printer's own window can change this too.
+        if self.sides != Sides::ByHand {
+            self.sides = match s.as_ref().filter(|_| self.two_sided).map(|s| s.duplex()) { Some(2) => Sides::Long, Some(3) => Sides::Short, _ => Sides::One };
+        }
         self.settings = s;
         self.changes += 1;
+    }
+
+    fn set_sides(&mut self, s: Sides) {
+        self.sides = s;
+        let way = match s { Sides::Long => 2, Sides::Short => 3, _ => 1 };
+        if self.two_sided && let Some(old) = &self.settings && old.duplex() != way {
+            self.settings = Some(old.with_duplex(&self.printers[self.at], way));
+            self.changes += 1;
+        }
+    }
+
+    fn set_mode(&mut self, m: Mode) {
+        (self.mode, self.sheet) = (m, 0);
+        // The halves of a booklet only meet if the paper is turned on its short edge.
+        if m == Mode::Booklet { self.set_sides(if self.two_sided { Sides::Short } else { Sides::ByHand }); }
+        if m == Mode::Poster { self.set_sides(Sides::One); }
+    }
+
+    /// The layout with everything that belongs to a booklet or a poster.
+    pub fn effective(&self) -> print::Layout {
+        match self.mode {
+            Mode::Usual => self.layout,
+            Mode::Booklet => print::Layout { cols: 2, rows: 1, swap: false, turn: Turn::Landscape, order: if self.right { Order::AcrossBack } else { Order::Across }, border: false, ..self.layout },
+            Mode::Poster => print::Layout { cols: 1, rows: 1, poster: Some(self.poster), ..self.layout },
+        }
+    }
+
+    /// The printed sides of one copy.
+    fn all_sides(&self, pages: &[usize], sizes: &[(f32, f32)]) -> Vec<Vec<usize>> {
+        match self.mode {
+            Mode::Usual => print::sides(pages, self.layout.per_side(), 1),
+            Mode::Booklet => print::booklet(pages),
+            Mode::Poster => print::poster(pages, sizes, &self.effective(), self.area),
+        }
     }
 
     /// Start a new preview if something changed, one at a time.
@@ -100,7 +163,7 @@ impl PrintUi {
                 Err(e) => (self.seen, self.trouble) = (None, e),
             }
         }
-        let want = Shown { printer: self.at, changes: self.changes, side: side.to_vec(), layout: self.layout };
+        let want = Shown { printer: self.at, changes: self.changes, side: side.to_vec(), layout: self.effective() };
         if self.rx.is_some() || self.shown.as_ref() == Some(&want) {
             return;
         }
@@ -136,6 +199,26 @@ impl PrintUi {
                 self.adopt(Some(new));
             }
             ui.end_row();
+            label(ui, "Print as");
+            ui.horizontal(|ui| {
+                for (m, n, hint) in [(Mode::Usual, "Pages", "One or more pages on each side"), (Mode::Booklet, "Booklet", "Fold the printed stack in the middle, and the pages follow each other"), (Mode::Poster, "Poster", "One page over several sheets, to be joined")] {
+                    if ui.selectable_label(self.mode == m, n).on_hover_text(hint).clicked() && self.mode != m { self.set_mode(m); }
+                }
+            });
+            ui.end_row();
+            match self.mode {
+                Mode::Usual => {}
+                Mode::Booklet => {
+                    label(ui, "Bound on the");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.right, false, "Left");
+                        ui.selectable_value(&mut self.right, true, "Right").on_hover_text("For languages written from right to left");
+                    });
+                    ui.end_row();
+                }
+                Mode::Poster => self.poster_choices(ui),
+            }
+            if self.mode != Mode::Booklet {
             label(ui, "Orientation");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.layout.turn, Turn::Auto, "Auto").on_hover_text("Turns the paper so the pages come out largest");
@@ -143,6 +226,8 @@ impl PrintUi {
                 ui.selectable_value(&mut self.layout.turn, Turn::Landscape, "Landscape");
             });
             ui.end_row();
+            }
+            if self.mode == Mode::Usual {
             label(ui, "Pages per sheet");
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -193,12 +278,28 @@ impl PrintUi {
                 ui.checkbox(&mut self.layout.border, "Border around each page");
                 ui.end_row();
             }
-            label(ui, "Paper sides");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.sides, Sides::One, "One side");
-                ui.selectable_value(&mut self.sides, Sides::ByHand, "Both sides by hand").on_hover_text("Prints the fronts, then waits while you turn the stack over");
-            });
-            ui.end_row();
+            }
+            if self.mode != Mode::Poster {
+                label(ui, "Paper sides");
+                let (mut s, both) = (self.sides, matches!(self.sides, Sides::Long | Sides::Short));
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut s, Sides::One, "One side");
+                    if self.two_sided && ui.selectable_label(both, "Both sides").on_hover_text("The printer turns the paper by itself").clicked() && !both {
+                        s = if self.mode == Mode::Booklet { Sides::Short } else { Sides::Long };
+                    }
+                    ui.selectable_value(&mut s, Sides::ByHand, "Both sides by hand").on_hover_text("Prints the fronts, then waits while you turn the stack over");
+                });
+                ui.end_row();
+                if both && self.mode == Mode::Usual {
+                    ui.label("");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut s, Sides::Long, "Turn on the long edge").on_hover_text("Like a book, for upright pages");
+                        ui.selectable_value(&mut s, Sides::Short, "On the short edge").on_hover_text("Like a book, for pages that lie on their side");
+                    });
+                    ui.end_row();
+                }
+                if s != self.sides { self.set_sides(s); }
+            }
             label(ui, "Quality");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.fine, true, "Fine").on_hover_text("Up to 600 dpi");
@@ -206,6 +307,31 @@ impl PrintUi {
             });
             ui.end_row();
         });
+    }
+
+    fn poster_choices(&mut self, ui: &mut egui::Ui) {
+        let p = &mut self.poster;
+        label(ui, "Size");
+        ui.horizontal(|ui| {
+            if ui.selectable_label(matches!(p.by, By::Sheets(..)), "Fill").on_hover_text("As large as this many sheets allow").clicked() { p.by = By::Sheets(2, 2); }
+            if ui.selectable_label(matches!(p.by, By::Percent(_)), "Exact").on_hover_text("As many sheets as this size needs. 100% prints a plan at its own scale").clicked() { p.by = By::Percent(100.0); }
+            match &mut p.by {
+                By::Sheets(c, r) => {
+                    ui.add(egui::DragValue::new(c).range(1..=20));
+                    ui.label("across by");
+                    ui.add(egui::DragValue::new(r).range(1..=20));
+                    ui.label("down");
+                }
+                By::Percent(k) => { ui.add(egui::DragValue::new(k).range(10.0..=2000.0).speed(1.0).max_decimals(0).suffix("%")); }
+            }
+        });
+        ui.end_row();
+        label(ui, "Overlap");
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut p.overlap).range(0.0..=50.0).speed(0.2).max_decimals(0).suffix(" mm"));
+            ui.checkbox(&mut p.marks, "Cut marks").on_hover_text("Cut one sheet at its marks and lay it on the marks of the next");
+        });
+        ui.end_row();
     }
 
     fn picture(&mut self, ui: &mut egui::Ui, count: usize) {
@@ -239,6 +365,10 @@ pub enum Dialog {
     Turn(print::Job, bool),
     Ocr { languages: Vec<(String, String)>, at: usize, skip: bool },
     Convert { to: To, dpi: f32 },
+    Protect(crate::protect::Protect),
+    Header(Box<running::Header>),
+    Watermark(Box<running::Watermark>),
+    Certify(Box<crate::certify::Certify>),
 }
 
 pub enum Done {
@@ -247,6 +377,7 @@ pub enum Done {
     Words(Vec<(usize, Vec<ocr::Word>)>),
     /// A new, unsaved document.
     New(Vec<u8>),
+    Compared(crate::compare::Compared),
 }
 
 pub struct Work {
@@ -264,7 +395,7 @@ impl Work {
 }
 
 impl Folio {
-    fn start(
+    pub fn start(
         &mut self,
         ctx: &egui::Context,
         label: &'static str,
@@ -292,6 +423,16 @@ impl Folio {
     pub fn open_ocr(&mut self) {
         self.pick = Pick::default();
         self.dialog = Some(Dialog::Ocr { languages: ocr::languages(), at: 0, skip: true });
+    }
+
+    pub fn open_header(&mut self) {
+        self.pick = Pick::default();
+        self.dialog = Some(Dialog::Header(Default::default()));
+    }
+
+    pub fn open_watermark(&mut self) {
+        self.pick = Pick::default();
+        self.dialog = Some(Dialog::Watermark(Default::default()));
     }
 
     pub fn open_convert(&mut self, to: To) {
@@ -324,13 +465,15 @@ impl Folio {
             Ok(Done::Turn(b)) => self.dialog = Some(Dialog::Turn(b, true)),
             Ok(Done::New(b)) => {
                 if self.show(Arc::new(b)) {
-                    (self.undo, self.redo, self.path, self.dirty) = (vec![], vec![], None, true);
+                    (self.undo, self.redo, self.path, self.dirty, self.lock) = (vec![], vec![], None, true, None);
+                    self.compared = None;
                     (self.cur, self.goto) = (0, Some(0));
                     self.turns.fill(0);
                     self.msg = "Converted. Save to keep the PDF.".into();
                 }
             }
             Ok(Done::Words(w)) => self.add_words(w),
+            Ok(Done::Compared(c)) => self.show_changes(c),
         }
     }
 
@@ -357,7 +500,7 @@ impl Folio {
     }
 
     /// The page choices shared by every dialog. Returns the pages, or what is wrong.
-    fn choose_pages(&mut self, ui: &mut egui::Ui, reverse: bool) -> Result<Vec<usize>, String> {
+    pub fn choose_pages(&mut self, ui: &mut egui::Ui, reverse: bool) -> Result<Vec<usize>, String> {
         let p = &mut self.pick;
         ui.label(RichText::new("Pages").strong());
         ui.horizontal(|ui| {
@@ -412,12 +555,15 @@ impl Folio {
         let mut go: Option<Box<dyn FnOnce(&mut Self)>> = None;
         let Some(bytes) = self.bytes.clone() else { return };
         let title = self.path.as_ref().and_then(|p| p.file_name()).map_or("Folio document".into(), |n| n.to_string_lossy().into_owned());
-        let r = egui::Modal::new(egui::Id::unique("dialog")).frame(card(ctx)).show(ctx, |ui| {
-            ui.set_width(if matches!(dialog, Dialog::Print(_)) { 720.0 } else { 430.0 });
+        let r = egui::Modal::new(egui::Id::unique(("dialog", std::mem::discriminant(&dialog)))).frame(card(ctx)).show(ctx, |ui| {
+            ui.set_width(match dialog { Dialog::Print(_) => 720.0, Dialog::Header(_) | Dialog::Watermark(_) => 650.0, _ => 430.0 });
             ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().interact_size.y = 25.0;
             let fill = if ui.visuals().dark_mode { egui::Color32::from_gray(52) } else { egui::Color32::from_gray(232) };
             ui.visuals_mut().widgets.inactive.weak_bg_fill = fill;
             let (mut ready, mut verb) = (true, "Print");
+            // The pages as they are drawn, which is how they are put on paper.
+            let sizes: Vec<(f32, f32)> = self.pages.iter().map(|p| (p.0[0], p.0[1])).collect();
             match &mut dialog {
                 Dialog::Print(o) => {
                     ui.heading("Print");
@@ -457,7 +603,7 @@ impl Folio {
                             });
                             if ready && let Ok(v) = &pages {
                                 ui.vertical(|ui| {
-                                    let all = print::sides(v, o.layout.per_side(), 1);
+                                    let all = o.all_sides(v, &sizes);
                                     o.sheet = o.sheet.min(all.len() - 1);
                                     o.preview(ctx, &bytes, &all[o.sheet]);
                                     o.picture(ui, all.len());
@@ -471,15 +617,15 @@ impl Folio {
                             ready = false;
                         }
                         Ok(v) if ready => {
-                            let one = print::sides(&v, o.layout.per_side(), 1);
-                            let sheets = o.copies * if o.sides == Sides::ByHand { one.len().div_ceil(2) } else { one.len() };
+                            let mut one = o.all_sides(&v, &sizes);
+                            let sheets = o.copies * if o.sides == Sides::One { one.len() } else { one.len().div_ceil(2) };
                             ui.label(RichText::new(format!("{} page{} on {sheets} sheet{} of paper", v.len(), s(v.len()), s(sheets))).weak());
                             let mut job = print::Job {
                                 printer: o.printers[o.at].clone(),
                                 settings: o.settings.clone(),
                                 name: title.clone(),
-                                sides: print::sides(&v, o.layout.per_side(), o.copies),
-                                layout: o.layout,
+                                sides: vec![],
+                                layout: o.effective(),
                                 max_dpi: if o.fine { 600.0 } else { 300.0 },
                                 output: None,
                             };
@@ -487,7 +633,12 @@ impl Folio {
                             if o.sides == Sides::ByHand && one.len() > 1 {
                                 let (f, b) = print::by_hand(&one, o.copies, false);
                                 job.sides = f;
-                                backs = Some(print::Job { sides: b, ..job.clone() });
+                                // Booklets lie on their side, so turning the stack like a page puts the backs upside down.
+                                backs = Some(print::Job { sides: b, layout: print::Layout { flip: o.mode == Mode::Booklet, ..job.layout }, ..job.clone() });
+                            } else {
+                                // The next copy starts on a new sheet.
+                                if matches!(o.sides, Sides::Long | Sides::Short) && one.len() % 2 == 1 { one.push(vec![]); }
+                                job.sides = (0..o.copies).flat_map(|_| one.clone()).collect();
                             }
                             let ctx = ctx.clone();
                             go = Some(Box::new(move |me| me.send(&ctx, job, bytes, backs)));
@@ -499,6 +650,7 @@ impl Folio {
                     ui.heading("Turn the stack over");
                     ui.label("The fronts are done. When the printer stops, put the whole stack back in the tray with the blank side ready to print, then continue.");
                     ui.checkbox(reverse, "Print the last sheet first").on_hover_text("Right for most printers that deliver pages face down");
+                    ui.checkbox(&mut job.layout.flip, "Print the backs upside down").on_hover_text("Needed for booklets and wide pages if you turn the stack over its long edge");
                     ui.label(RichText::new("New to this printer? Try a 4-page print first to learn which way the stack goes.").weak());
                     verb = "Print backs";
                     let (mut job, ctx) = (job.clone(), ctx.clone());
@@ -575,23 +727,80 @@ impl Folio {
                         }
                     }
                 }
+                Dialog::Header(h) => {
+                    verb = "Add";
+                    match low(ui, |ui| self.header_ui(ui, h)) {
+                        Err(e) => {
+                            if !e.is_empty() { ui.colored_label(ui.visuals().error_fg_color, e); }
+                            ready = false;
+                        }
+                        Ok(v) => {
+                            close = self.remove_running(ui, Running::Header, &v);
+                            let h = h.clone();
+                            go = Some(Box::new(move |me| me.add_header(&h, &v)));
+                        }
+                    }
+                }
+                Dialog::Watermark(h) => {
+                    verb = "Add";
+                    match low(ui, |ui| self.watermark_ui(ui, h)) {
+                        Err(e) => {
+                            if !e.is_empty() { ui.colored_label(ui.visuals().error_fg_color, e); }
+                            ready = false;
+                        }
+                        Ok(v) => {
+                            close = self.remove_running(ui, Running::Watermark, &v);
+                            let h = h.clone();
+                            go = Some(Box::new(move |me| me.add_watermark(&h, &v)));
+                        }
+                    }
+                }
+                Dialog::Certify(c) => {
+                    verb = "Sign";
+                    ready = low(ui, |ui| self.certify_ui(ui, c));
+                    // The certificate cannot be copied, so the dialog itself is handed over below.
+                    go = Some(Box::new(|_| {}));
+                }
+                Dialog::Protect(p) => {
+                    verb = "Protect";
+                    let now = self.lock.is_some();
+                    match p.ui(ui, now) {
+                        Err(e) => {
+                            if !e.is_empty() { ui.colored_label(ui.visuals().error_fg_color, e); }
+                            ready = false;
+                        }
+                        Ok(()) => {
+                            let p = p.clone();
+                            go = Some(Box::new(move |me| me.protect(&p)));
+                        }
+                    }
+                    if now && ui.button("Remove the password").clicked() {
+                        self.remove_password();
+                        close = true;
+                    }
+                }
             }
             ui.add_space(4.0);
             let mut run = false;
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // A row takes only its own height, so the window can become smaller again.
+            ui.horizontal(|ui| ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let b = egui::Button::new(RichText::new(verb).color(egui::Color32::WHITE)).fill(crate::ACCENT);
                 run = ui.add_enabled(ready && go.is_some(), b).clicked();
-                close = ui.button("Cancel").clicked();
-            });
+                close |= ui.button("Cancel").clicked();
+            }));
             run
         });
         let run = r.inner;
         // A stray click must not lose the second half of a two-sided print.
         let dismissed = r.should_close() && !matches!(dialog, Dialog::Turn(..));
-        if !close && !dismissed && !run {
+        let old = if !close && !dismissed && !run {
             self.dialog = Some(dialog);
-        }
+            None
+        } else {
+            Some(dialog)
+        };
         if run {
+            if let Some(Dialog::Certify(c)) = &old { self.certify(c); }
             if let Some(g) = go {
                 g(self);
             }
@@ -653,6 +862,12 @@ pub fn document(bytes: &Bytes, pages: &[usize], to: To, done: &AtomicUsize, canc
 fn label(ui: &mut egui::Ui, s: &str) {
     ui.spacing_mut().interact_size.y = 25.0;
     ui.horizontal(|ui| ui.label(s));
+}
+
+/// In a low window the choices scroll, and the buttons below stay in view.
+fn low<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let height = (ui.ctx().content_rect().height() - 120.0).max(160.0);
+    egui::ScrollArea::vertical().max_height(height).show(ui, f).inner
 }
 
 /// The panel behind every dialog.

@@ -20,7 +20,7 @@ pub fn folder() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("Folio")
 }
 
-fn key(p: &Path) -> String {
+pub fn key(p: &Path) -> String {
     let full = std::path::absolute(p).unwrap_or_else(|_| p.to_owned());
     full.to_string_lossy().to_lowercase()
 }
@@ -72,6 +72,19 @@ pub fn set_remember(dir: &Path, on: bool) {
     } else {
         clear(dir);
         let _ = swap(dir, "forget", "Folio does not remember where PDFs were left.\n");
+    }
+}
+
+/// PDFs opened from a folder go to a tab of the open window, unless that was turned off.
+pub fn tabs(dir: &Path) -> bool {
+    !dir.join("windows").exists()
+}
+
+pub fn set_tabs(dir: &Path, on: bool) {
+    if on {
+        let _ = std::fs::remove_file(dir.join("windows"));
+    } else {
+        let _ = swap(dir, "windows", "Folio opens each PDF in a window of its own.\n");
     }
 }
 

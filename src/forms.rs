@@ -369,6 +369,20 @@ fn draw(d: &mut Document, id: ObjectId, inside: &str) -> Res<Object> {
     Ok(d.add_object(s).into())
 }
 
+/// Store a picture with its clear parts.
+pub fn picture(d: &mut Document, img: &image::RgbaImage) -> ObjectId {
+    let (w, h) = img.dimensions();
+    let layer = |space: &str, data: Vec<u8>| {
+        let mut s = Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "ColorSpace" => space, "BitsPerComponent" => 8 }, data);
+        let _ = s.compress();
+        s
+    };
+    let mask = d.add_object(layer("DeviceGray", img.pixels().map(|p| p[3]).collect()));
+    let mut s = layer("DeviceRGB", img.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect());
+    s.dict.set("SMask", mask);
+    d.add_object(s)
+}
+
 /// Add a picture as a stamp. `r` is its place on screen, and `rgba` has straight alpha.
 pub fn stamp(d: &mut Document, page: usize, to_screen: hayro::kurbo::Affine, r: [f32; 4], img: &image::RgbaImage) -> Res<()> {
     let id = edit::page(d, page)?;
@@ -379,16 +393,7 @@ pub fn stamp(d: &mut Document, page: usize, to_screen: hayro::kurbo::Affine, r: 
     let ys = [o.y, a.y, b.y, e.y];
     let edge = |v: [f64; 4]| (v.into_iter().fold(f64::MAX, f64::min) as f32, v.into_iter().fold(f64::MIN, f64::max) as f32);
     let ((x0, x1), (y0, y1)) = (edge(xs), edge(ys));
-    let (w, h) = img.dimensions();
-    let layer = |space: &str, data: Vec<u8>| {
-        let mut s = Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "ColorSpace" => space, "BitsPerComponent" => 8 }, data);
-        let _ = s.compress();
-        s
-    };
-    let mask = d.add_object(layer("DeviceGray", img.pixels().map(|p| p[3]).collect()));
-    let mut s = layer("DeviceRGB", img.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect());
-    s.dict.set("SMask", mask);
-    let pic = d.add_object(s);
+    let pic = picture(d, img);
     let rect: Vec<Object> = [x0, y0, x1, y1].map(Object::from).to_vec();
     let ap = d.add_object(Stream::new(
         dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => rect.clone(), "Resources" => dictionary! { "XObject" => dictionary! { "P" => pic } } },

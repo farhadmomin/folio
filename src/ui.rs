@@ -1,6 +1,8 @@
 //! The window around the page: the bar on top, tools on the left, the dock below, pages and page controls on the right.
 use crate::convert::To;
+use crate::tabs::Order;
 use crate::{ACCENT, COLORS, Folio, Tool, convert, dialog, edit, icons, store};
+use lopdf::Permissions;
 use eframe::egui::{self, Align, Color32, Key, Layout, Rect, RichText, Sense, Stroke, vec2};
 
 /// What the panel on the left shows.
@@ -14,6 +16,7 @@ pub enum Panel {
     Redact,
     Convert,
     Create,
+    Compare,
 }
 
 /// A few words of help below the tools of a panel.
@@ -33,19 +36,22 @@ impl Folio {
         };
     }
 
-    fn use_tool(&mut self, t: Tool) {
+    pub fn use_tool(&mut self, t: Tool) {
         self.commit_text();
+        (self.chosen, self.outline) = (None, None);
         self.tool = t;
     }
 
     pub fn ask_print(&mut self) {
         self.commit_text();
-        if !self.marked() { self.open_print(); }
+        if !self.marked() && self.may(Permissions::PRINTABLE, "printing") { self.open_print(); }
     }
 
     fn ask_convert(&mut self, to: To) {
         self.commit_text();
-        if !self.marked() { self.open_convert(to); }
+        // Pages in a file of their own are not protected any more.
+        let need = if to == To::Pdf { Permissions::empty() } else { Permissions::COPYABLE };
+        if !self.marked() && self.may(need, "copying") { self.open_convert(to); }
     }
 
     fn set_night(&mut self, ctx: &egui::Context) {
@@ -58,12 +64,15 @@ impl Folio {
         let some = self.bytes.is_some();
         let item = |ui: &mut egui::Ui, on: bool, name: &str, key: &str| ui.add_enabled(on, egui::Button::new(name).shortcut_text(key)).clicked();
         if item(ui, true, "Open…", "Ctrl+O") { self.ask_open(); }
+        if item(ui, true, "New tab", "Ctrl+T") { self.orders.push(Order::New); }
+        if item(ui, some || self.tabbed, "Close tab", "Ctrl+W") { self.orders.push(Order::Close); }
         if item(ui, true, "Open in new window…", "Ctrl+Shift+O") { self.ask_windows(); }
         if item(ui, true, "New window", "Ctrl+N") { self.window(None); }
         ui.separator();
         if item(ui, some, "Save", "Ctrl+S") { self.commit_text(); self.save(false); }
         if item(ui, some, "Save as…", "Ctrl+Shift+S") { self.commit_text(); self.save(true); }
         if item(ui, some, "Print…", "Ctrl+P") { self.ask_print(); }
+        if item(ui, some, "Protect with a password…", "") { self.ask_protect(); }
         ui.separator();
         if item(ui, some, "Turn this page right", "Ctrl+R") { self.turn_view(false, 1); }
         if item(ui, some, "Turn this page left", "Ctrl+Shift+R") { self.turn_view(false, 3); }
@@ -75,6 +84,8 @@ impl Folio {
             store::set_remember(&store::folder(), self.remember);
             self.kept = None;
         }
+        let mut tabs = store::tabs(&store::folder());
+        if ui.checkbox(&mut tabs, "Open PDFs in tabs").on_hover_text("When off, a PDF opened from a folder gets a window of its own").changed() { store::set_tabs(&store::folder(), tabs); }
         if ui.button("Delete cache").on_hover_text("Forget where each PDF was left. Your PDFs are not touched").clicked() {
             let n = store::clear(&store::folder());
             // Not written again until the page is moved.
@@ -94,7 +105,7 @@ impl Folio {
             let mut area = Rect::NOTHING;
             for (name, p) in [("Tools", Panel::All), ("Edit", Panel::Edit), ("Comment", Panel::Comment), ("Organize", Panel::Organize), ("Sign", Panel::Sign), ("Convert", Panel::Convert)] {
                 // What has no part of its own here belongs to Tools.
-                let on = self.panel_open && (self.panel == p || p == Panel::All && matches!(self.panel, Panel::Redact | Panel::Create));
+                let on = self.panel_open && (self.panel == p || p == Panel::All && matches!(self.panel, Panel::Redact | Panel::Create | Panel::Compare));
                 let r = ui.add_enabled_ui(some || p == Panel::All, |ui| icons::tab(ui, name, on)).inner;
                 area = area.union(r.rect);
                 if r.clicked() {
@@ -110,10 +121,11 @@ impl Folio {
                 });
                 ui.add_enabled_ui(!self.redo.is_empty(), |ui| if icons::button(ui, icons::REDO, "Redo", "Ctrl+Y", false).clicked() { self.step(false); });
                 ui.add_enabled_ui(!self.undo.is_empty(), |ui| if icons::button(ui, icons::UNDO, "Undo", "Ctrl+Z", false).clicked() { self.step(true); });
-                if some {
+                let state = [(self.lock.is_some(), "protected"), (self.dirty, "edited")].iter().filter(|s| s.0).map(|s| s.1).collect::<Vec<_>>().join(", ");
+                if some && (!self.tabbed || !state.is_empty()) {
                     let n = self.path.as_ref().and_then(|p| p.file_name()).map_or("New document".into(), |n| n.to_string_lossy().into_owned());
                     ui.add_space(8.0);
-                    ui.centered_and_justified(|ui| ui.add(egui::Label::new(RichText::new(format!("{n}{}", if self.dirty { " (edited)" } else { "" })).weak()).truncate()));
+                    ui.centered_and_justified(|ui| ui.add(egui::Label::new(RichText::new(if self.tabbed { state } else if state.is_empty() { n } else { format!("{n} ({state})") }).weak()).truncate()));
                 }
             });
         });
@@ -136,6 +148,7 @@ impl Folio {
             Panel::Redact => "Redact",
             Panel::Convert => "Convert",
             Panel::Create => "Create a PDF",
+            Panel::Compare => "Compare",
         };
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -160,15 +173,28 @@ impl Folio {
                 }
                 Panel::Comment => {
                     self.tool_rows(ui, &[(Tool::Highlight, icons::HIGHLIGHT, "Highlight", "H"), (Tool::Pen, icons::PEN, "Draw", "P"), (Tool::Rect, icons::BOX, "Box", "R"), (Tool::Text, icons::TEXT, "Text", "T")]);
-                    note(ui, "Colors are at the bottom of the page.");
+                    self.tool_rows(ui, &[(Tool::Underline, icons::UNDERLINE, "Underline", "U"), (Tool::Strike, icons::STRIKE, "Strikethrough", "K"), (Tool::Note, icons::NOTE, "Sticky note", "N"), (Tool::Stamp, icons::STAMP, "Stamp", "S")]);
+                    self.tool_rows(ui, &[(Tool::Distance, icons::RULER, "Measure distance", "M"), (Tool::Area, icons::AREA, "Measure area", "A")]);
+                    if icons::row(ui, icons::SELECT, "Move or delete", "V", self.tool == Tool::Select).clicked() { self.use_tool(Tool::Select); }
+                    note(ui, match self.tool {
+                        Tool::Select => "Click a mark on the page. Drag it to move it, or press Delete.",
+                        Tool::Note => "Click where the note should go.",
+                        Tool::Stamp => "Choose the words at the bottom, then click the page.",
+                        Tool::Distance => "Drag from one point to another. Set the drawing's scale at the bottom.",
+                        Tool::Area => "Click each corner, then the first one again.",
+                        _ => "Colors are at the bottom of the page.",
+                    });
                 }
                 Panel::Organize => self.organize(ui),
+                Panel::Compare => self.changes(ui),
                 Panel::Sign => {
                     if self.signature.is_some() && icons::row(ui, icons::SIGN, "Place signature", "", false).clicked() { self.commit_text(); self.place(None); }
                     if icons::row(ui, icons::PLUS, "New signature…", "", false).clicked() { self.new_signature(); }
                     self.tool_rows(ui, &[(Tool::Select, icons::SELECT, "Fill in fields", "V"), (Tool::Text, icons::TEXT, "Add text", "T")]);
                     let fields = self.nav_ver == self.ver && !self.nav.fields.is_empty();
                     note(ui, if fields { "Green areas on the page can be filled in. Tab goes to the next one." } else { "This PDF has no fields to fill in. Use Add text to write on it." });
+                    ui.add_space(8.0);
+                    self.signatures(ui);
                 }
                 Panel::Redact => {
                     self.tool_rows(ui, &[(Tool::Redact, icons::REDACT, "Mark areas", "X")]);
@@ -198,8 +224,8 @@ impl Folio {
         let mut hit = None;
         for (group, list) in [
             ("On the page", [(icons::EDIT, "Edit"), (icons::COMMENT, "Comment"), (icons::SIGN, "Sign"), (icons::REDACT, "Redact")].as_slice()),
-            ("Pages", &[(icons::ORGANIZE, "Organize"), (icons::OCR, "Scan (OCR)")]),
-            ("Files", &[(icons::OPEN, "Open"), (icons::CREATE, "Create"), (icons::CONVERT, "Convert"), (icons::PRINT, "Print")]),
+            ("Pages", &[(icons::ORGANIZE, "Organize"), (icons::OCR, "Scan (OCR)"), (icons::HEADER, "Numbering"), (icons::WATERMARK, "Watermark")]),
+            ("Files", &[(icons::OPEN, "Open"), (icons::CREATE, "Create"), (icons::CONVERT, "Convert"), (icons::PRINT, "Print"), (icons::LOCK, "Protect"), (icons::COMPARE, "Compare")]),
         ] {
             ui.add_space(6.0);
             ui.horizontal(|ui| { ui.add_space(4.0); ui.label(RichText::new(group).size(12.0).weak()); });
@@ -222,10 +248,14 @@ impl Folio {
             Some("Redact") => self.show_panel(Panel::Redact),
             Some("Organize") => self.show_panel(Panel::Organize),
             Some("Scan (OCR)") => { self.commit_text(); self.open_ocr(); }
+            Some("Numbering") => { self.commit_text(); if !self.marked() { self.open_header(); } }
+            Some("Watermark") => { self.commit_text(); if !self.marked() { self.open_watermark(); } }
             Some("Open") => self.ask_open(),
             Some("Create") => self.show_panel(Panel::Create),
             Some("Convert") => self.show_panel(Panel::Convert),
             Some("Print") => self.ask_print(),
+            Some("Compare") => self.show_panel(Panel::Compare),
+            Some("Protect") => self.ask_protect(),
             _ => {}
         }
     }
@@ -244,25 +274,27 @@ impl Folio {
     fn organize(&mut self, ui: &mut egui::Ui) {
         let (n, len) = (self.cur, self.pages.len());
         ui.horizontal(|ui| { ui.add_space(10.0); ui.label(RichText::new(format!("Page {} of {len}", n + 1)).weak()); });
-        if icons::row(ui, icons::TURN, "Rotate right", "", false).clicked() { self.edit(|d| edit::rotate(d, n, 90)); }
-        if icons::row(ui, icons::TURN_LEFT, "Rotate left", "", false).clicked() { self.edit(|d| edit::rotate(d, n, -90)); }
+        if icons::row(ui, icons::TURN, "Rotate right", "", false).clicked() { self.arrange(|d| edit::rotate(d, n, 90)); }
+        if icons::row(ui, icons::TURN_LEFT, "Rotate left", "", false).clicked() { self.arrange(|d| edit::rotate(d, n, -90)); }
         ui.add_enabled_ui(n > 0, |ui| if icons::row(ui, icons::UP, "Move up", "", false).clicked() { self.move_page(n, n - 1); });
         ui.add_enabled_ui(n + 1 < len, |ui| if icons::row(ui, icons::DOWN, "Move down", "", false).clicked() { self.move_page(n, n + 1); });
-        ui.add_enabled_ui(len > 1, |ui| if icons::row(ui, icons::DELETE, "Delete page", "", false).clicked() { self.edit(|d| edit::delete(d, n)); });
+        ui.add_enabled_ui(len > 1, |ui| if icons::row(ui, icons::DELETE, "Delete page", "", false).clicked() { self.arrange(|d| edit::delete(d, n)); });
         if icons::row(ui, icons::CREATE, "Insert PDF after…", "", false).clicked()
             && let Some(p) = dialog().pick_file() {
             match std::fs::read(p) {
-                Ok(b) => self.edit(|d| edit::insert(d, n, &b).map(|_| ())),
+                Ok(b) => self.arrange(|d| edit::insert(d, n, &b).map(|_| ())),
                 Err(e) => self.msg = e.to_string(),
             }
         }
+        if icons::row(ui, icons::HEADER, "Header, footer, numbers…", "", false).clicked() { self.commit_text(); self.open_header(); }
+        if icons::row(ui, icons::WATERMARK, "Watermark…", "", false).clicked() { self.commit_text(); self.open_watermark(); }
         if icons::row(ui, icons::EXTRACT, "Extract pages…", "", false).clicked() { self.ask_convert(To::Pdf); }
         note(ui, "These change the file. To turn a page only for reading, use the round arrow on the right.");
     }
 
     fn move_page(&mut self, from: usize, to: usize) {
         let old = self.ver;
-        self.edit(|d| edit::move_page(d, from, to));
+        self.arrange(|d| edit::move_page(d, from, to));
         if self.ver != old {
             self.turns.swap(from, to);
             self.goto = Some(to);
@@ -302,13 +334,10 @@ impl Folio {
     pub fn rail(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.add_space(6.0);
-        let marks = !self.nav.marks.is_empty();
         ui.vertical_centered(|ui| {
-            let (thumbs, list) = (self.sidebar && !(self.contents && marks), self.sidebar && self.contents && marks);
+            let (thumbs, list) = (self.sidebar && !self.contents, self.sidebar && self.contents);
             if icons::button(ui, icons::PAGES, "Pages", "Small pictures of every page", thumbs).clicked() { (self.sidebar, self.contents) = (!thumbs, false); }
-            ui.add_enabled_ui(marks, |ui| {
-                if icons::button(ui, icons::BOOKMARK, "Contents", if marks { "The bookmarks of this PDF" } else { "This PDF has no bookmarks" }, list).clicked() { (self.sidebar, self.contents) = (!list, true); }
-            });
+            if icons::button(ui, icons::BOOKMARK, "Contents", "The bookmarks of this PDF. Ctrl+B adds one", list).clicked() { (self.sidebar, self.contents) = (!list, true); }
         });
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(6.0);
@@ -390,8 +419,9 @@ impl Folio {
 
     /// Choices of the tool in use, floating above the dock. Nothing is shown for a tool without any.
     pub fn options(&mut self, ctx: &egui::Context, desk: Rect) {
-        let colors = matches!(self.tool, Tool::Highlight | Tool::Pen | Tool::Rect | Tool::Text);
-        if self.placing.is_none() && self.editing.is_none() && !colors && self.tool != Tool::Redact { return; }
+        let colors = !matches!(self.tool, Tool::Select | Tool::Cover | Tool::Edit | Tool::Redact);
+        let chosen = self.tool == Tool::Select && self.chosen_note().is_some();
+        if !chosen && self.placing.is_none() && self.editing.is_none() && !colors && self.tool != Tool::Redact { return; }
         let area = egui::Area::new(egui::Id::unique("tools")).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(desk.center_bottom() - vec2(0.0, 58.0));
         area.show(ctx, |ui| {
             egui::Frame::popup(ui.style()).corner_radius(12).show(ui, |ui| {
@@ -413,6 +443,8 @@ impl Folio {
                         let done = ui.button("Done").on_hover_text("Enter").clicked();
                         if remove { e.text.clear(); }
                         if remove || done { self.commit_text(); }
+                    } else if chosen {
+                        self.note_choices(ui);
                     } else if self.tool == Tool::Redact {
                         if self.redacting.is_some() {
                             ui.spinner();
@@ -434,10 +466,15 @@ impl Folio {
                         for (i, c) in COLORS.iter().enumerate() {
                             let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
                             ui.painter().circle_filled(r.center(), 6.5, Color32::from_rgb(c[0], c[1], c[2]));
-                            if self.color == i { ui.painter().circle_stroke(r.center(), 8.5, Stroke::new(1.5, ACCENT)); }
-                            if resp.clicked() { self.color = i; }
+                            if self.color() == i { ui.painter().circle_stroke(r.center(), 8.5, Stroke::new(1.5, ACCENT)); }
+                            if resp.clicked() { self.set_color(i); }
                         }
-                        if self.tool == Tool::Text { ui.add(egui::DragValue::new(&mut self.size).range(6.0..=96.0).suffix(" pt")); }
+                        match self.tool {
+                            Tool::Text => _ = ui.add(egui::DragValue::new(&mut self.size).range(6.0..=96.0).suffix(" pt")),
+                            Tool::Stamp => self.stamp_choices(ui),
+                            Tool::Distance | Tool::Area => self.measure_choices(ui),
+                            _ => {}
+                        }
                     }
                 });
             });

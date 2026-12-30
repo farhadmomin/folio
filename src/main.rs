@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Folio: a small, fast PDF viewer and editor.
+mod certify;
+mod compare;
 mod convert;
 mod dialogs;
 mod edit;
@@ -7,13 +9,18 @@ mod engine;
 mod forms;
 mod icons;
 mod links;
+mod notes;
+mod outline;
 mod ocr;
 mod pick;
 mod print;
+mod protect;
 mod redact;
 mod retype;
+mod running;
 mod sign;
 mod store;
+mod tabs;
 mod ui;
 mod uninstall;
 mod update;
@@ -23,10 +30,11 @@ use eframe::egui::{self, Color32, Key, Modifiers, Pos2, Rect, RichText, Sense, S
 use edit::Mark;
 use engine::{Ch, Data, Job, Kind, Out, Queue};
 use hayro::kurbo::Affine;
+use lopdf::Permissions;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 const COLORS: [[u8; 3]; 5] = [[255, 214, 64], [122, 220, 130], [98, 178, 255], [240, 80, 80], [30, 30, 34]];
 const ACCENT: Color32 = Color32::from_rgb(18, 156, 116);
@@ -44,6 +52,20 @@ enum Tool {
     Edit,
     /// Mark content to be removed for good.
     Redact,
+    Underline,
+    Strike,
+    Note,
+    Stamp,
+    Distance,
+    Area,
+}
+
+/// Typed text of Folio that is being changed: its place in the list, its old area, and what it was.
+struct Retyping {
+    at: usize,
+    r: [f32; 4],
+    was: (String, f32, usize),
+    focus: bool,
 }
 
 /// A line of the PDF while it is being changed.
@@ -105,13 +127,11 @@ impl Spot {
     }
 }
 
-enum Next {
-    Close,
-    Open(Vec<PathBuf>),
-}
-
+/// One open document. The window around it is in `tabs`.
 struct Folio {
     queue: Queue,
+    /// For the threads that draw pages. They start with the first page.
+    tx: Option<Sender<Out>>,
     rx: Receiver<Out>,
     pending: HashSet<(usize, Kind)>,
     ver: u64,
@@ -167,7 +187,27 @@ struct Folio {
     folded: HashSet<usize>,
     goto_text: String,
     tool: Tool,
-    color: usize,
+    /// The colors last used for highlighting, for text, and for everything else.
+    colors: [usize; 3],
+    /// The chosen annotation: its page, and its place in the page's list.
+    chosen: Option<(usize, usize)>,
+    /// Where the pointer took hold of it, and whether to resize it.
+    moving: Option<(Pos2, bool)>,
+    noting: Option<notes::Noting>,
+    /// The chosen bookmark, and a name being typed for one.
+    bookmark: Option<usize>,
+    naming: Option<outline::Naming>,
+    /// How the open file is protected, and the question for a password.
+    lock: Option<protect::Lock>,
+    asking: Option<protect::Asking>,
+    compared: Option<compare::Compared>,
+    /// Take from the file which bookmarks are folded.
+    refold: bool,
+    retyping: Option<Retyping>,
+    stamp: notes::Stamp,
+    measure: notes::Measure,
+    /// The corners clicked so far while measuring an area.
+    outline: Option<(usize, Vec<[f32; 2]>)>,
     sel: Option<(usize, usize, usize)>,
     drag: Vec<[f32; 2]>,
     drag_page: usize,
@@ -187,8 +227,12 @@ struct Folio {
     said: (String, f64),
     panel: ui::Panel,
     panel_open: bool,
-    next: Option<Next>,
-    closing: bool,
+    /// What the window should do, such as opening a file in another tab.
+    orders: Vec<tabs::Order>,
+    /// The name of the file is already on a tab.
+    tabbed: bool,
+    /// The window asks something, so keys are not for the document.
+    paused: bool,
     pick: pick::Pick,
     dialog: Option<dialogs::Dialog>,
     work: Option<dialogs::Work>,
@@ -196,16 +240,11 @@ struct Folio {
 }
 
 impl Folio {
-    fn new(ctx: &egui::Context, file: Option<PathBuf>) -> Self {
-        theme(ctx);
-        let queue: Queue = Default::default();
+    fn new(ctx: &egui::Context) -> Self {
         let (tx, rx) = channel();
-        for _ in 0..3 {
-            let (q, t, c) = (queue.clone(), tx.clone(), ctx.clone());
-            std::thread::spawn(move || engine::worker(q, t, c));
-        }
-        let mut s = Self {
-            queue,
+        Self {
+            queue: Default::default(),
+            tx: Some(tx),
             rx,
             pending: HashSet::new(),
             ver: 0,
@@ -249,7 +288,20 @@ impl Folio {
             folded: HashSet::new(),
             goto_text: String::new(),
             tool: Tool::Select,
-            color: 0,
+            colors: [0, 4, 3],
+            chosen: None,
+            moving: None,
+            noting: None,
+            bookmark: None,
+            naming: None,
+            lock: None,
+            asking: None,
+            compared: None,
+            refold: false,
+            retyping: None,
+            stamp: notes::Stamp { word: notes::STAMPS[0].into(), date: true },
+            measure: notes::Measure { scale: 1.0, unit: notes::UNITS[0] },
+            outline: None,
             sel: None,
             drag: vec![],
             drag_page: 0,
@@ -266,47 +318,30 @@ impl Folio {
             said: Default::default(),
             panel: ui::Panel::All,
             panel_open: true,
-            next: None,
-            closing: false,
+            orders: vec![],
+            tabbed: false,
+            paused: false,
             pick: Default::default(),
             dialog: None,
             work: None,
             ctx: ctx.clone(),
-        };
-        if let Some(p) = file {
-            s.open_any(vec![p]);
-        }
-        s
-    }
-
-    /// Open a PDF, or turn pictures or a Word file into a new one.
-    fn open_any(&mut self, files: Vec<PathBuf>) {
-        let Some(first) = files.first() else { return };
-        if convert::is(first, convert::IMAGES) || convert::is(first, convert::WORD) {
-            let ctx = self.ctx.clone();
-            self.import(&ctx, files);
-        } else {
-            self.open(&first.clone());
-            self.windows(&files[1..]);
         }
     }
 
-    /// Open each PDF in a window of its own. Every window is a separate program, so one cannot disturb another.
-    fn windows(&mut self, files: &[PathBuf]) {
-        for f in files.iter().filter(|f| convert::is(f, &["pdf"])).take(20) { self.window(Some(f)); }
-    }
-
+    /// Open another window. Every window is a separate program, so one cannot disturb another.
     fn window(&mut self, f: Option<&Path>) {
         #[cfg(test)]
         self.msg.push_str(&format!("[window {}]", f.map_or("empty".into(), |f| f.file_name().unwrap().to_string_lossy().into_owned())));
         #[cfg(not(test))]
-        if let Err(e) = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(f).spawn()) {
+        if let Err(e) = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--window").args(f).spawn()) {
             self.msg = format!("Could not open another window: {e}");
         }
     }
 
     fn ask_windows(&mut self) {
-        if let Some(f) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_files() { self.windows(&f); }
+        if let Some(f) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_files() {
+            for f in f.iter().take(20) { self.window(Some(f)); }
+        }
     }
 
     /// Write down where this PDF is being read. Not on every move, as the file is on disk.
@@ -367,27 +402,30 @@ impl Folio {
     }
 
     fn open(&mut self, p: &Path) {
-        self.keep_place(0.0, true);
         match std::fs::read(p) {
-            Ok(b) => {
-                if self.show(Arc::new(b)) {
-                    self.path = Some(p.to_owned());
-                    (self.undo, self.redo, self.dirty) = (vec![], vec![], false);
-                    (self.cur, self.goto, self.msg) = (0, Some(0), String::new());
-                    (self.fit, self.whole, self.kept) = (true, false, None);
-                    self.turns.fill(0);
-                    if let Some(at) = store::place(&store::folder(), p).filter(|_| self.remember) {
-                        let n = at.page.min(self.pages.len() - 1);
-                        (self.goto, self.goto_y) = (Some(n), at.top.clamp(0.0, self.pages[n].0[1]));
-                        if let Some(z) = at.zoom { (self.fit, self.zoom) = (false, z.clamp(0.2, 5.0)); }
-                    }
-                    self.back.clear();
-                    self.redacted = false;
-                    self.folded.clear();
-                    self.nav = Default::default();
-                }
-            }
+            Ok(b) => self.unlock(p, Arc::new(b), None),
             Err(e) => self.msg = format!("Could not open the file: {e}"),
+        }
+    }
+
+    fn opened(&mut self, p: &Path, b: Bytes, lock: Option<protect::Lock>) {
+        self.keep_place(0.0, true);
+        if self.show(b) {
+            (self.lock, self.compared) = (lock, None);
+            self.path = Some(p.to_owned());
+            (self.undo, self.redo, self.dirty) = (vec![], vec![], false);
+            (self.cur, self.goto, self.msg) = (0, Some(0), String::new());
+            (self.fit, self.whole, self.kept) = (true, false, None);
+            self.turns.fill(0);
+            if let Some(at) = store::place(&store::folder(), p).filter(|_| self.remember) {
+                let n = at.page.min(self.pages.len() - 1);
+                (self.goto, self.goto_y) = (Some(n), at.top.clamp(0.0, self.pages[n].0[1]));
+                if let Some(z) = at.zoom { (self.fit, self.zoom) = (false, z.clamp(0.2, 5.0)); }
+            }
+            self.back.clear();
+            self.redacted = false;
+            self.folded.clear();
+            self.nav = Default::default();
         }
     }
 
@@ -416,6 +454,8 @@ impl Folio {
                 self.text.clear();
                 (self.sel, self.typing, self.editing, self.parsed) = (None, None, None, None);
                 (self.filling, self.placing) = (None, None);
+                (self.chosen, self.moving, self.noting, self.retyping, self.outline) = (None, None, None, None, None);
+                (self.bookmark, self.naming) = (None, None);
                 self.marks.clear();
                 self.editable.clear();
                 self.drag.clear();
@@ -439,7 +479,22 @@ impl Folio {
         }
     }
 
+    /// Change the content, which the owner of a protected PDF may not allow.
     fn edit(&mut self, f: impl FnOnce(&mut lopdf::Document) -> edit::Res<()>) {
+        if self.may(Permissions::MODIFIABLE, "changes") { self.change(f); }
+    }
+
+    /// Add or change comments.
+    fn comment(&mut self, f: impl FnOnce(&mut lopdf::Document) -> edit::Res<()>) {
+        if self.may(Permissions::ANNOTABLE, "comments") { self.change(f); }
+    }
+
+    /// Add, remove or turn pages, or change the bookmarks.
+    fn arrange(&mut self, f: impl FnOnce(&mut lopdf::Document) -> edit::Res<()>) {
+        if self.may(Permissions::MODIFIABLE | Permissions::ASSEMBLABLE, "changes") { self.change(f); }
+    }
+
+    fn change(&mut self, f: impl FnOnce(&mut lopdf::Document) -> edit::Res<()>) {
         let Some(old) = self.bytes.clone() else { return };
         let new = edit::load(&old).and_then(|mut d| f(&mut d).and_then(|_| edit::save(&mut d)));
         self.accept(old, new);
@@ -454,6 +509,7 @@ impl Folio {
 
     fn redact(&mut self) {
         let Some(b) = self.bytes.clone().filter(|_| !self.marks.is_empty() && self.redacting.is_none()) else { return };
+        if !self.may(Permissions::MODIFIABLE, "changes") { return; }
         let (tx, rx) = channel();
         let (ver, marks, ctx) = (self.ver, self.marks.clone(), self.ctx.clone());
         std::thread::spawn(move || {
@@ -492,6 +548,7 @@ impl Folio {
     fn accept(&mut self, old: Bytes, new: edit::Res<Vec<u8>>) {
         match new {
             Ok(b) => {
+                let signed = self.lock.is_none() && self.nav.signed.iter().any(|s| s.state == certify::State::Good);
                 if self.show(Arc::new(b)) {
                     self.undo.push(old);
                     if self.undo.len() > 30 {
@@ -500,6 +557,10 @@ impl Folio {
                     self.redo.clear();
                     self.dirty = true;
                     self.msg.clear();
+                    if signed {
+                        self.nav.signed.clear();
+                        self.msg = "This change makes the signature in this PDF invalid. Undo brings it back.".into();
+                    }
                 }
             }
             Err(e) => self.msg = e,
@@ -516,7 +577,7 @@ impl Folio {
 
     fn save(&mut self, ask: bool) -> bool {
         if self.marked() { return false; }
-        let Some(b) = self.bytes.clone() else { return false };
+        let Some(mut b) = self.bytes.clone() else { return false };
         let p = match (&self.path, ask) {
             (Some(p), false) if !self.redacted => Some(p.clone()),
             (Some(p), _) if self.redacted => {
@@ -526,6 +587,12 @@ impl Folio {
             _ => dialog().set_file_name("document.pdf").save_file(),
         };
         let Some(p) = p else { return false };
+        if let Some(l) = &self.lock {
+            match protect::seal(&b, l) {
+                Ok(s) => b = Arc::new(s),
+                Err(e) => { self.msg = e; return false; }
+            }
+        }
         // Write next to the target first, so a failed save never damages the original.
         let tmp = p.with_extension("pdf.folio-tmp");
         match std::fs::write(&tmp, &b[..]).and_then(|_| std::fs::rename(&tmp, &p)) {
@@ -547,6 +614,12 @@ impl Folio {
     fn request(&mut self, page: usize, kind: Kind, scale: f32) {
         if self.pending.insert((page, kind)) {
             let j = Job { page, kind, scale, invert: self.night };
+            if let Some(tx) = self.tx.take() {
+                for _ in 0..3 {
+                    let (q, t, c) = (self.queue.clone(), tx.clone(), self.ctx.clone());
+                    std::thread::spawn(move || engine::worker(q, t, c));
+                }
+            }
             let mut g = self.queue.0.lock().unwrap();
             if kind == Kind::Page { g.jobs.push_front(j) } else { g.jobs.push_back(j) }
             drop(g);
@@ -571,7 +644,7 @@ impl Folio {
         if let Some((v, n)) = self.nav_rx.as_ref().and_then(|r| r.try_recv().ok())
             && v == self.ver
         {
-            if self.nav.marks.len() != n.marks.len() {
+            if std::mem::take(&mut self.refold) || self.nav.marks.len() != n.marks.len() {
                 self.folded = n.marks.iter().enumerate().filter(|(_, m)| m.folded).map(|m| m.0).collect();
             }
             (self.nav, self.nav_ver, self.nav_rx) = (n, v, None);
@@ -693,13 +766,12 @@ impl Folio {
     fn ask_open(&mut self) {
         let all: Vec<&str> = [&["pdf"][..], convert::IMAGES, convert::WORD].concat();
         let pick = rfd::FileDialog::new().add_filter("PDF, pictures and Word files", &all).add_filter("PDF", &["pdf"]);
-        // More than one PDF: the first opens here, the others in windows of their own.
         if let Some(p) = pick.pick_files() { self.request_open(p); }
     }
 
     fn request_open(&mut self, p: Vec<PathBuf>) {
         self.commit_text();
-        if self.dirty { self.next = Some(Next::Open(p)) } else { self.open_any(p) }
+        self.orders.push(tabs::Order::Open(p));
     }
 
     /// The lines of a page that can be changed. Read once per page.
@@ -741,6 +813,7 @@ impl Folio {
     }
 
     fn change_line(&mut self, e: Editing, shift: [f32; 2]) {
+        if !self.may(Permissions::MODIFIABLE, "changes") { return; }
         let Some(old) = self.bytes.clone() else { return };
         if e.text.trim_end() == e.line.text && e.size == e.line.size && e.color == e.line.color && shift == [0.0; 2] { return; }
         let tf = self.pages[e.page].1;
@@ -760,20 +833,41 @@ impl Folio {
         if let Some(e) = self.editing.take() {
             self.change_line(e, [0.0; 2]);
         }
+        self.commit_note();
         if let Some((p, at, s)) = self.typing.take() {
-            if !s.trim().is_empty() {
-                self.apply(p, Mark::Text(at, s, self.size));
-            }
+            let old = self.retyping.take();
+            let (tf, c) = (self.pages[p].1, COLORS[self.colors[1]].map(|v| v as f32 / 255.0));
+            let empty = s.trim().is_empty();
+            if old.as_ref().is_some_and(|o| o.was == (s.clone(), self.size, self.colors[1])) || (old.is_none() && empty) { return; }
+            let m = Mark::Text(at, s, self.size);
+            self.comment(|d| {
+                if !empty { edit::mark(d, p, tf, &m, c)?; }
+                // The new text was added at the end, so the old one is still where it was.
+                old.map_or(Ok(()), |o| notes::remove(d, p, o.at))
+            });
         }
     }
 
+    /// Which of the last used colors belongs to a tool.
+    fn color_of(t: Tool) -> usize {
+        match t { Tool::Highlight => 0, Tool::Text => 1, _ => 2 }
+    }
+
+    fn color(&self) -> usize {
+        self.colors[Self::color_of(self.tool)]
+    }
+
+    fn set_color(&mut self, i: usize) {
+        self.colors[Self::color_of(self.tool)] = i;
+    }
+
     fn apply(&mut self, p: usize, m: Mark) {
-        let (tf, c) = (self.pages[p].1, COLORS[self.color].map(|v| v as f32 / 255.0));
-        self.edit(|d| edit::mark(d, p, tf, &m, c));
+        let (tf, c) = (self.pages[p].1, COLORS[self.color()].map(|v| v as f32 / 255.0));
+        self.comment(|d| edit::mark(d, p, tf, &m, c));
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() || self.work.is_some() || self.next.is_some() || self.making.is_some() || self.update.is_some() { return; }
+        if self.held() || self.paused { return; }
         let hit = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
         let (c, cs) = (Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::SHIFT);
         if hit(c, Key::N) { self.window(None); }
@@ -783,6 +877,7 @@ impl Folio {
         if hit(c, Key::O) { self.ask_open(); }
         if self.bytes.is_none() { return; }
         if hit(c, Key::P) { self.ask_print(); }
+        if hit(c, Key::B) { self.new_bookmark(); }
         if hit(c, Key::F) { self.find_open = true; }
         if hit(c, Key::Plus) || hit(c, Key::Equals) { self.set_zoom(self.zoom * 1.2); }
         if hit(c, Key::Minus) { self.set_zoom(self.zoom / 1.2); }
@@ -792,23 +887,29 @@ impl Folio {
         if hit(Modifiers::NONE, Key::Escape) {
             // The first Escape only leaves the line being changed.
             if self.editing.take().is_some() || self.filling.take().is_some() || self.placing.take().is_some() { return; }
+            if self.naming.take().is_some() || self.noting.take().is_some() || self.outline.take().is_some() || self.chosen.take().is_some() { return; }
+            self.retyping = None;
             (self.typing, self.sel, self.find_open, self.tool) = (None, None, false, Tool::Select);
         }
         if ctx.memory(|m| m.focused().is_some()) { return; }
-        if hit(Modifiers::NONE, Key::Enter) { self.commit_signature(); }
+        if hit(Modifiers::NONE, Key::Enter) {
+            self.commit_signature();
+            self.close_area();
+        }
+        if self.chosen_note().is_some_and(|n| !n.locked) && hit(Modifiers::NONE, Key::Delete) { self.delete_note(); }
         if hit(Modifiers::ALT, Key::ArrowLeft) { self.go_back(); }
         if hit(cs, Key::Z) || hit(c, Key::Y) { self.step(false); }
         if hit(c, Key::Z) { self.step(true); }
         if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
-            if let Some(s) = self.copied() { ctx.copy_text(s); }
+            if let Some(s) = self.copied() && self.may(Permissions::COPYABLE, "copying") { ctx.copy_text(s); }
         }
         let last = self.pages.len().saturating_sub(1);
         if hit(Modifiers::NONE, Key::PageDown) { self.goto = Some((self.cur + 1).min(last)); }
         if hit(Modifiers::NONE, Key::PageUp) { self.goto = Some(self.cur.saturating_sub(1)); }
         if hit(Modifiers::NONE, Key::Home) { self.goto = Some(0); }
         if hit(Modifiers::NONE, Key::End) { self.goto = Some(last); }
-        for (k, t) in [(Key::V, Tool::Select), (Key::H, Tool::Highlight), (Key::P, Tool::Pen), (Key::R, Tool::Rect), (Key::T, Tool::Text), (Key::W, Tool::Cover), (Key::E, Tool::Edit), (Key::X, Tool::Redact)] {
-            if hit(Modifiers::NONE, k) { self.tool = t; }
+        for (k, t) in [(Key::V, Tool::Select), (Key::H, Tool::Highlight), (Key::P, Tool::Pen), (Key::R, Tool::Rect), (Key::T, Tool::Text), (Key::W, Tool::Cover), (Key::E, Tool::Edit), (Key::X, Tool::Redact), (Key::U, Tool::Underline), (Key::K, Tool::Strike), (Key::N, Tool::Note), (Key::S, Tool::Stamp), (Key::M, Tool::Distance), (Key::A, Tool::Area)] {
+            if hit(Modifiers::NONE, k) { self.use_tool(t); }
         }
     }
 
@@ -876,15 +977,16 @@ impl Folio {
         // The last bookmark at or before the current page.
         let page = |m: &links::Mark| if let Some(links::Target::Page(p, _)) = m.to { Some(p) } else { None };
         let here = shown.iter().filter(|i| page(&self.nav.marks[**i]).is_some_and(|p| p <= self.cur)).max_by_key(|i| (page(&self.nav.marks[**i]), std::cmp::Reverse(**i))).copied();
-        let mut go = None;
+        let (mut go, mut change) = (None, None);
+        let current = self.nav_ver == self.ver;
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, 22.0, shown.len(), |ui, rows| {
             for &i in &shown[rows] {
-                let m = &self.nav.marks[i];
+                let depth = self.nav.marks[i].depth;
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.set_min_height(22.0);
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(m.depth.min(8) as f32 * 12.0);
-                    let parent = self.nav.marks.get(i + 1).is_some_and(|n| n.depth > m.depth);
+                    ui.add_space(depth.min(8) as f32 * 12.0);
+                    let parent = self.nav.marks.get(i + 1).is_some_and(|n| n.depth > depth);
                     let (r, resp) = ui.allocate_exact_size(vec2(16.0, 22.0), if parent { Sense::click() } else { Sense::hover() });
                     if parent {
                         let folded = self.folded.contains(&i);
@@ -893,13 +995,21 @@ impl Folio {
                         ui.painter().add(egui::Shape::line(tip, Stroke::new(1.5, col)));
                         if resp.clicked() && !self.folded.remove(&i) { self.folded.insert(i); }
                     }
+                    if self.naming.as_ref().is_some_and(|n| n.at == Some(i)) {
+                        self.name_field(ui);
+                        return;
+                    }
+                    let m = &self.nav.marks[i];
                     let text = if here == Some(i) { RichText::new(&m.title).color(ACCENT).strong() } else { RichText::new(&m.title) };
-                    let b = ui.add_enabled(m.to.is_some(), egui::Button::new(text).frame(false).truncate());
-                    if b.on_hover_text(&m.title).clicked() { go = m.to.clone(); }
+                    let back = if self.bookmark == Some(i) { ui.visuals().widgets.hovered.weak_bg_fill } else { Color32::TRANSPARENT };
+                    let b = ui.add(egui::Button::new(if m.to.is_some() { text } else { text.weak() }).fill(back).stroke(Stroke::NONE).truncate()).on_hover_text(&m.title);
+                    if b.clicked() { (go, self.bookmark) = (m.to.clone(), Some(i)); }
+                    if current { b.context_menu(|ui| if let Some(c) = self.bookmark_menu(ui, i) { change = Some((i, c)); }); }
                 });
             }
         });
         if let Some(t) = go { self.follow(t); }
+        if let Some((i, c)) = change { self.change_bookmark(i, c); }
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
@@ -956,6 +1066,7 @@ impl Folio {
         if !self.text.contains_key(&p) { self.request(p, Kind::Text, 1.0); }
         let to = |q: [f32; 4]| spot.rect(q);
         let paint = ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
+        self.paint_changes(&paint, p, spot);
         if self.find_open {
             for (i, h) in self.hits.iter().enumerate().filter(|h| h.1.0 == p) {
                 let a = if i == self.hit { 130 } else { 60 };
@@ -967,7 +1078,7 @@ impl Folio {
         }
         let resp = ui.interact(r, ui.scope_id().with(("page", p)), Sense::click_and_drag());
         if resp.hovered() {
-            ui.ctx().set_cursor_icon(if matches!(self.tool, Tool::Select | Tool::Highlight | Tool::Text | Tool::Edit) { egui::CursorIcon::Text } else { egui::CursorIcon::Crosshair });
+            ui.ctx().set_cursor_icon(if matches!(self.tool, Tool::Select | Tool::Highlight | Tool::Underline | Tool::Strike | Tool::Text | Tool::Edit) { egui::CursorIcon::Text } else { egui::CursorIcon::Crosshair });
         }
         let at = |q: Pos2| spot.at(q);
         self.show_fields(ui, p, spot);
@@ -988,16 +1099,42 @@ impl Folio {
             link = Some(l.to.clone());
         }
         let resp = match &link { Some(l) => resp.on_hover_text_at_pointer(l.about()), None => resp };
-        let c = COLORS[self.color];
+        let mut note = None;
+        if self.tool == Tool::Select && !resp.dragged() && field.is_none() && link.is_none()
+            && let Some(q) = resp.hover_pos().or(resp.interact_pointer_pos())
+            && let Some(n) = self.note_at(p, at(q)) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            note = Some(n.clone());
+        }
+        let resp = match &note { Some(n) if !n.text.is_empty() && self.noting.is_none() => resp.on_hover_text_at_pointer(&n.text), _ => resp };
+        let c = COLORS[self.color()];
         let col = Color32::from_rgb(c[0], c[1], c[2]);
         if resp.clicked() {
             self.sel = None;
             if let Some(l) = link { self.follow(l); }
-            let had = self.typing.is_some() || self.editing.is_some();
+            let had = self.typing.is_some() || self.editing.is_some() || self.noting.is_some();
             // Clicking the field again while its list is open closes the list.
             let same = matches!((&self.filling, &field), (Some(a), Some(b)) if a.field.id == b.id);
             self.commit_text();
+            self.chosen = None;
             if let Some(f) = field.filter(|_| !same) { self.use_field(p, f); }
+            if let Some(n) = note {
+                self.chosen = Some((p, n.at));
+                // The text of a sticky note is all there is to it.
+                if n.kind == "Text" { self.write_note(); }
+            }
+            if let Some(q) = resp.interact_pointer_pos().filter(|_| !had) {
+                match self.tool {
+                    Tool::Note => self.new_note(p, at(q)),
+                    Tool::Stamp => self.add_stamp(p, at(q)),
+                    Tool::Area => match self.outline.as_mut().filter(|o| o.0 == p) {
+                        Some((_, v)) if v.len() > 2 && (resp.double_clicked() || (spot.pos(v[0]) - q).length() < 8.0) => self.close_area(),
+                        Some((_, v)) => v.push(at(q)),
+                        None => self.outline = Some((p, vec![at(q)])),
+                    },
+                    _ => {}
+                }
+            }
             if self.tool == Tool::Text && !had {
                 if let Some(q) = resp.interact_pointer_pos().map(at) {
                     self.straighten(p, q[1]);
@@ -1029,7 +1166,7 @@ impl Folio {
             let (a, b) = (self.drag[0], *self.drag.last().unwrap());
             let q = norm(a, b);
             match self.tool {
-                Tool::Select | Tool::Highlight => {
+                Tool::Select | Tool::Highlight | Tool::Underline | Tool::Strike => {
                     if let (Some(a), Some(b)) = (self.nearest(p, a), self.nearest(p, b)) { self.sel = Some((p, a, b)); }
                 }
                 Tool::Pen => {
@@ -1039,7 +1176,7 @@ impl Folio {
                 Tool::Rect => { paint.rect_stroke(to(q), 0.0, Stroke::new(1.5 * z, col), egui::StrokeKind::Middle); }
                 Tool::Cover => { paint.rect_filled(to(q), 0.0, Color32::from_gray(235)); }
                 Tool::Redact => { paint.rect(to(q), 0.0, red.gamma_multiply(0.25), Stroke::new(1.5, red), egui::StrokeKind::Inside); }
-                Tool::Text => {}
+                Tool::Text | Tool::Note | Tool::Stamp | Tool::Distance | Tool::Area => {}
                 Tool::Edit => {
                     if self.editing.is_none() && let Some(l) = self.line_at(p, a) {
                         let (x, y) = (b[0] - a[0], b[1] - a[1]);
@@ -1056,6 +1193,16 @@ impl Folio {
                 Tool::Highlight => {
                     let ls = self.sel.map(|s| self.lines(p, s.1, s.2)).unwrap_or_default();
                     self.apply(p, Mark::Highlight(if ls.is_empty() { vec![q] } else { ls }));
+                }
+                Tool::Underline | Tool::Strike => {
+                    let ls = self.sel.map(|s| self.lines(p, s.1, s.2)).unwrap_or_default();
+                    if ls.is_empty() { self.msg = "There is no text here to mark. For scans, run OCR first.".into(); }
+                    else { self.apply(p, if self.tool == Tool::Underline { Mark::Underline(ls) } else { Mark::Strike(ls) }); }
+                }
+                Tool::Distance => {
+                    let (a, b) = (d[0], d[d.len() - 1]);
+                    let s = self.measure.distance(a, b);
+                    if (a[0] - b[0]).hypot(a[1] - b[1]) > 3.0 { self.apply(p, Mark::Distance(a, b, s)); }
                 }
                 Tool::Pen => self.apply(p, Mark::Pen(d, 2.0)),
                 Tool::Rect => self.apply(p, Mark::Rect(q, 1.5)),
@@ -1076,6 +1223,9 @@ impl Folio {
             }
         }
         self.show_signature(ui, p, r, z);
+        self.show_chosen(ui, p, spot);
+        self.show_measuring(ui, p, spot, resp.hover_pos());
+        self.show_noting(ui, p, spot);
         let mut done = false;
         if let Some(e) = self.editing.as_mut().filter(|e| e.page == p) {
             let old = to(e.line.r);
@@ -1091,10 +1241,11 @@ impl Folio {
         if done { self.commit_text(); }
         if let Some((tp, o, s)) = &mut self.typing {
             if *tp == p {
+                if let Some(o) = &self.retyping { paint.rect_filled(to(o.r), 0.0, paper); }
                 let pos = r.min + vec2(o[0], o[1]) * z;
                 let te = egui::TextEdit::multiline(s).font(egui::FontId::proportional(self.size * z)).text_color(col).desired_rows(1).frame(egui::Frame::NONE).hint_text("Type, then click away");
                 let id = ui.put(Rect::from_min_size(pos, vec2((r.right() - pos.x).max(60.0), self.size * z * 1.3)), te);
-                if s.is_empty() { id.request_focus(); }
+                if s.is_empty() || self.retyping.as_mut().is_some_and(|o| std::mem::take(&mut o.focus)) { id.request_focus(); }
             }
         }
     }
@@ -1106,6 +1257,13 @@ fn norm(a: [f32; 2], b: [f32; 2]) -> [f32; 4] {
 
 fn picture(ui: &egui::Ui, t: egui::TextureId, r: Rect) {
     ui.painter().image(t, r, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+}
+
+/// Today as in "30 Dec 2026".
+fn today() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    format!("{} {} {}", t.wDay, months[(t.wMonth as usize).clamp(1, 12) - 1], t.wYear)
 }
 
 fn dialog() -> rfd::FileDialog {
@@ -1129,9 +1287,10 @@ fn theme(ctx: &egui::Context) {
     }
 }
 
-impl eframe::App for Folio {
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        self.draw(ui);
+impl Drop for Folio {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.queue.0.lock() { g.over = true; }
+        self.queue.1.notify_all();
     }
 }
 
@@ -1141,14 +1300,6 @@ impl Folio {
         self.receive(&ctx);
         self.keys(&ctx);
         if let Some(p) = ctx.input(|i| (!i.raw.dropped_files.is_empty()).then(|| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>())) { self.request_open(p); }
-        if ctx.input(|i| i.viewport().close_requested()) { self.commit_text(); }
-        if ctx.input(|i| i.viewport().close_requested()) && self.work.as_ref().is_some_and(|w| w.can_cancel()) {
-            // Closing now would cut off a print or conversion halfway.
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        } else if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.closing {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.next = Some(Next::Close);
-        }
         let bar = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(8, 0));
         egui::Panel::top("bar").exact_size(46.0).frame(bar).show(ui, |ui| self.toolbar(ui));
         if self.find_open && !self.pages.is_empty() {
@@ -1163,12 +1314,11 @@ impl Folio {
             let slim = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(4, 0));
             egui::Panel::right("rail").exact_size(42.0).resizable(false).frame(slim).show(ui, |ui| self.rail(ui));
             if self.sidebar {
-                let list = self.contents && !self.nav.marks.is_empty();
+                let list = self.contents;
                 egui::Panel::right(if list { "contents" } else { "pages" }).exact_size(if list { 260.0 } else { 140.0 }).resizable(false).show(ui, |ui| {
                     ui.add_space(8.0);
                     if list {
-                        ui.label(RichText::new("Contents").size(15.0).strong());
-                        ui.add_space(4.0);
+                        self.contents_top(ui);
                         self.contents(ui);
                     } else {
                         self.thumbs(ui);
@@ -1188,35 +1338,14 @@ impl Folio {
         self.dialogs(&ctx);
         self.signature_window(&ctx);
         self.update_window(&ctx);
-        let closing = ctx.input(|i| i.viewport().close_requested());
-        self.keep_place(ctx.input(|i| i.time), closing);
+        self.password_window(&ctx);
+        self.keep_place(ctx.input(|i| i.time), false);
         // The file name first, so windows can be told apart in the taskbar.
         let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| format!("{}{} - Folio", if self.dirty { "*" } else { "" }, n.to_string_lossy()));
         let name = name.unwrap_or("Folio".into());
         if name != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(name.clone()));
             self.title = name;
-        }
-        if self.next.is_some() {
-            egui::Modal::new(egui::Id::unique("unsaved")).frame(dialogs::card(&ctx)).show(&ctx, |ui| {
-                ui.heading("Save your changes?");
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let save = ui.button("Save").clicked();
-                    let drop = ui.button("Don't save").clicked();
-                    if ui.button("Cancel").clicked() { self.next = None; }
-                    if drop || (save && self.save(false)) {
-                        match self.next.take() {
-                            Some(Next::Open(p)) => self.open_any(p),
-                            Some(Next::Close) => {
-                                self.closing = true;
-                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                            None => {}
-                        }
-                    }
-                });
-            });
         }
     }
 }
@@ -1227,12 +1356,26 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     if let Ok(exe) = std::env::current_exe() { update::tidy(&exe); }
+    // "--window" asks for a new window, even if PDFs usually go to a tab of the open one.
+    let mut files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let own = files.first().is_some_and(|a| a.as_os_str() == "--window");
+    if own { files.remove(0); }
+    let name = tabs::call::name();
+    let ear = if own || files.is_empty() || !store::tabs(&store::folder()) {
+        tabs::call::ear(&name, false)
+    } else {
+        match tabs::call::answer(&name, &files) { Ok(e) => e, Err(()) => return Ok(()) }
+    };
     let icon = egui::IconData { rgba: include_bytes!("../assets/folio.rgba").to_vec(), width: 64, height: 64 };
     let opt = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_icon(icon).with_inner_size([1180.0, 820.0]).with_min_inner_size([760.0, 420.0]).with_drag_and_drop(true),
         ..Default::default()
     };
-    eframe::run_native("Folio", opt, Box::new(|cc| Ok(Box::new(Folio::new(&cc.egui_ctx, std::env::args_os().nth(1).map(PathBuf::from))))))
+    eframe::run_native("Folio", opt, Box::new(move |cc| {
+        let ctx = cc.egui_ctx.clone();
+        let calls = ear.map(|e| e.listen(move || ctx.request_repaint()));
+        Ok(Box::new(tabs::Tabs::new(&cc.egui_ctx, files).listen(calls)))
+    }))
 }
 
 #[cfg(test)]

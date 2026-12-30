@@ -2,6 +2,7 @@
 use crate::forms::{self, Field, Kind};
 use crate::{ACCENT, Folio, Tool, convert, dialogs};
 use eframe::egui::{self, Color32, Key, Rect, Sense, Stroke, pos2, vec2};
+use lopdf::Permissions;
 use image::{Rgba, RgbaImage};
 
 pub struct Filling {
@@ -222,7 +223,7 @@ impl Folio {
         let Some(p) = self.placing.take() else { return };
         let Some((_, i)) = &self.signature else { return };
         let (i, tf) = (i.clone(), self.pages[p.page].1);
-        self.edit(|d| forms::stamp(d, p.page, tf, p.r, &i));
+        self.comment(|d| forms::stamp(d, p.page, tf, p.r, &i));
     }
 
     /// Draw the signature that is being placed, and move or resize it.
@@ -280,7 +281,8 @@ impl Folio {
 
     fn fill(&mut self, f: &Field, value: &str) {
         let old = self.ver;
-        self.edit(|d| forms::fill(d, f.id, value));
+        if !self.may(Permissions::FILLABLE | Permissions::ANNOTABLE, "filling it in") { return; }
+        self.change(|d| forms::fill(d, f.id, value));
         if self.ver != old {
             // Pages and places are the same as before, so links and fields can be used at once.
             self.nav_ver = self.ver;
