@@ -855,7 +855,7 @@ impl Folio {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h * s + 24.0), Sense::click());
                 if !ui.is_rect_visible(r) { continue; }
                 let img = Rect::from_min_size(pos2(r.center().x - w * s / 2.0, r.top()), vec2(w, h) * s);
-                ui.painter().rect_filled(img, 2.0, Color32::WHITE);
+                ui.painter().rect_filled(img, 2.0, if self.night { Color32::from_gray(30) } else { Color32::WHITE });
                 if let Some(t) = self.texture(p, Kind::Thumb, s * 1.5) { self.spot(p, img.min, s).picture(ui, t); }
                 if p == self.cur { ui.painter().rect_stroke(img.expand(2.0), 3.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside); }
                 ui.painter().text(pos2(r.center().x, img.bottom() + 5.0), egui::Align2::CENTER_TOP, p + 1, egui::FontId::proportional(11.0), ui.visuals().weak_text_color());
@@ -907,8 +907,9 @@ impl Folio {
         let sizes: Vec<_> = (0..self.pages.len()).map(|p| self.size(p)).collect();
         let (maxw, maxh) = sizes.iter().fold((1.0f32, 1.0f32), |a, s| (a.0.max(s[0]), a.1.max(s[1])));
         if self.fit {
+            // A whole page stands clear of the dock.
             let z = (avail.x - 36.0) / maxw;
-            self.zoom = if self.whole { z.min((avail.y - 28.0) / maxh) } else { z }.clamp(0.2, 2.5);
+            self.zoom = if self.whole { z.min((avail.y - 70.0) / maxh) } else { z }.clamp(0.2, 2.5);
         }
         let dz = ui.input(|i| i.zoom_delta());
         if dz != 1.0 { self.set_zoom(self.zoom * dz); }
@@ -1121,6 +1122,7 @@ fn theme(ctx: &egui::Context) {
             v.selection.stroke.color = if dark { Color32::from_rgb(170, 240, 214) } else { Color32::from_rgb(8, 84, 62) };
             v.panel_fill = if dark { Color32::from_gray(26) } else { Color32::from_gray(252) };
             v.widgets.noninteractive.bg_stroke.color = if dark { Color32::from_gray(44) } else { Color32::from_gray(230) };
+            v.faint_bg_color = if dark { Color32::from_gray(38) } else { Color32::from_gray(243) };
             v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             s.spacing.button_padding = vec2(9.0, 5.0);
         });
@@ -1173,14 +1175,15 @@ impl Folio {
                     }
                 });
             }
-            let quick = egui::Frame::NONE.fill(desk).inner_margin(egui::Margin { left: 8, ..Default::default() });
-            egui::Panel::left("quick").exact_size(48.0).resizable(false).show_separator_line(false).frame(quick).show(ui, |ui| self.quick(ui));
         }
         let area = ui.available_rect_before_wrap();
         egui::CentralPanel::no_frame().frame(egui::Frame::NONE.fill(desk)).show(ui, |ui| {
             if self.pages.is_empty() { self.welcome(ui) } else { self.canvas(ui) }
         });
-        if !self.pages.is_empty() { self.options(&ctx, area); }
+        if !self.pages.is_empty() {
+            self.dock(&ctx, area);
+            self.options(&ctx, area);
+        }
         self.toast(&ctx, area);
         self.dialogs(&ctx);
         self.signature_window(&ctx);

@@ -1,4 +1,4 @@
-//! The window around the page: the bar on top, tools on the left, pages and page controls on the right.
+//! The window around the page: the bar on top, tools on the left, the dock below, pages and page controls on the right.
 use crate::convert::To;
 use crate::{ACCENT, COLORS, Folio, Tool, convert, dialog, edit, icons, store};
 use eframe::egui::{self, Align, Color32, Key, Layout, Rect, RichText, Sense, Stroke, vec2};
@@ -15,13 +15,6 @@ pub enum Panel {
     Convert,
     Create,
 }
-
-const RED: Color32 = Color32::from_rgb(208, 72, 66);
-const BLUE: Color32 = Color32::from_rgb(58, 126, 214);
-const VIOLET: Color32 = Color32::from_rgb(138, 92, 208);
-const AMBER: Color32 = Color32::from_rgb(206, 138, 20);
-const PINK: Color32 = Color32::from_rgb(204, 74, 140);
-const GRAY: Color32 = Color32::from_rgb(120, 126, 134);
 
 /// A few words of help below the tools of a panel.
 fn note(ui: &mut egui::Ui, s: &str) {
@@ -97,14 +90,18 @@ impl Folio {
             let r = icons::button(ui, icons::MENU, "Menu", "Files, windows, turning pages and updates", false);
             egui::Popup::menu(&r).show(|ui| self.menu(ui));
             ui.add_space(4.0);
-            for (name, p) in [("All tools", Panel::All), ("Edit", Panel::Edit), ("Convert", Panel::Convert), ("Sign", Panel::Sign)] {
-                let own = matches!(self.panel, Panel::Edit | Panel::Convert | Panel::Sign);
-                let on = self.panel_open && if p == Panel::All { !own } else { self.panel == p };
-                let clicked = ui.add_enabled_ui(some || p == Panel::All, |ui| icons::tab(ui, name, on).clicked()).inner;
-                if clicked {
-                    if on && self.panel == p { self.close_panel(); } else { self.show_panel(p); }
+            let back = ui.painter().add(egui::Shape::Noop);
+            let mut area = Rect::NOTHING;
+            for (name, p) in [("Tools", Panel::All), ("Edit", Panel::Edit), ("Comment", Panel::Comment), ("Organize", Panel::Organize), ("Sign", Panel::Sign), ("Convert", Panel::Convert)] {
+                // What has no part of its own here belongs to Tools.
+                let on = self.panel_open && (self.panel == p || p == Panel::All && matches!(self.panel, Panel::Redact | Panel::Create));
+                let r = ui.add_enabled_ui(some || p == Panel::All, |ui| icons::tab(ui, name, on)).inner;
+                area = area.union(r.rect);
+                if r.clicked() {
+                    if self.panel_open && self.panel == p { self.close_panel(); } else { self.show_panel(p); }
                 }
             }
+            ui.painter().set(back, egui::Shape::rect_filled(area.expand(2.0), 9.0, ui.visuals().faint_bg_color));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(some, |ui| {
                     if icons::button(ui, icons::FIND, "Find", "Ctrl+F", self.find_open).clicked() { self.find_open = !self.find_open; }
@@ -131,11 +128,11 @@ impl Folio {
     pub fn side(&mut self, ui: &mut egui::Ui) {
         let some = self.bytes.is_some();
         let title = match self.panel {
-            Panel::All => "All tools",
-            Panel::Edit => "Edit a PDF",
-            Panel::Comment => "Add comments",
+            Panel::All => "Tools",
+            Panel::Edit => "Edit",
+            Panel::Comment => "Comment",
             Panel::Organize => "Organize pages",
-            Panel::Sign => "Fill and sign",
+            Panel::Sign => "Fill in and sign",
             Panel::Redact => "Redact",
             Panel::Convert => "Convert",
             Panel::Create => "Create a PDF",
@@ -150,22 +147,10 @@ impl Folio {
         ui.add_space(4.0);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-                        match self.panel {
-                Panel::All => {
-                    ui.add_enabled_ui(some, |ui| {
-                        if icons::row(ui, icons::EDIT, PINK, "Edit a PDF", "", false).clicked() { self.show_panel(Panel::Edit); }
-                        if icons::row(ui, icons::COMMENT, AMBER, "Add comments", "", false).clicked() { self.show_panel(Panel::Comment); }
-                        if icons::row(ui, icons::ORGANIZE, ACCENT, "Organize pages", "", false).clicked() { self.show_panel(Panel::Organize); }
-                        if icons::row(ui, icons::SIGN, VIOLET, "Fill and sign", "", false).clicked() { self.show_panel(Panel::Sign); }
-                        if icons::row(ui, icons::REDACT, RED, "Redact", "", false).clicked() { self.show_panel(Panel::Redact); }
-                        if icons::row(ui, icons::OCR, ACCENT, "Scan and OCR", "", false).clicked() { self.commit_text(); self.open_ocr(); }
-                        if icons::row(ui, icons::CONVERT, BLUE, "Convert", "", false).clicked() { self.show_panel(Panel::Convert); }
-                    });
-                    if icons::row(ui, icons::CREATE, RED, "Create a PDF", "", false).clicked() { self.show_panel(Panel::Create); }
-                    ui.add_enabled_ui(some, |ui| if icons::row(ui, icons::PRINT, GRAY, "Print", "", false).clicked() { self.ask_print(); });
-                }
+            match self.panel {
+                Panel::All => self.tiles(ui, some),
                 Panel::Edit => {
-                    self.tool_rows(ui, &[(Tool::Edit, icons::EDIT, PINK, "Edit text", "E"), (Tool::Text, icons::TEXT, BLUE, "Add text", "T"), (Tool::Cover, icons::COVER, GRAY, "Cover", "W")]);
+                    self.tool_rows(ui, &[(Tool::Edit, icons::EDIT, "Edit text", "E"), (Tool::Text, icons::TEXT, "Add text", "T"), (Tool::Cover, icons::COVER, "Cover", "W")]);
                     note(ui, match self.tool {
                         Tool::Edit => "Click a line to change it, or drag it to move it.",
                         Tool::Text => "Click the page where the text should start.",
@@ -174,31 +159,31 @@ impl Folio {
                     });
                 }
                 Panel::Comment => {
-                    self.tool_rows(ui, &[(Tool::Highlight, icons::HIGHLIGHT, AMBER, "Highlight", "H"), (Tool::Pen, icons::PEN, BLUE, "Draw", "P"), (Tool::Rect, icons::BOX, RED, "Box", "R"), (Tool::Text, icons::TEXT, VIOLET, "Text", "T")]);
+                    self.tool_rows(ui, &[(Tool::Highlight, icons::HIGHLIGHT, "Highlight", "H"), (Tool::Pen, icons::PEN, "Draw", "P"), (Tool::Rect, icons::BOX, "Box", "R"), (Tool::Text, icons::TEXT, "Text", "T")]);
                     note(ui, "Colors are at the bottom of the page.");
                 }
                 Panel::Organize => self.organize(ui),
                 Panel::Sign => {
-                    if self.signature.is_some() && icons::row(ui, icons::SIGN, VIOLET, "Place signature", "", false).clicked() { self.commit_text(); self.place(None); }
-                    if icons::row(ui, icons::PLUS, VIOLET, "New signature…", "", false).clicked() { self.new_signature(); }
-                    self.tool_rows(ui, &[(Tool::Select, icons::SELECT, GRAY, "Fill in fields", "V"), (Tool::Text, icons::TEXT, BLUE, "Add text", "T")]);
+                    if self.signature.is_some() && icons::row(ui, icons::SIGN, "Place signature", "", false).clicked() { self.commit_text(); self.place(None); }
+                    if icons::row(ui, icons::PLUS, "New signature…", "", false).clicked() { self.new_signature(); }
+                    self.tool_rows(ui, &[(Tool::Select, icons::SELECT, "Fill in fields", "V"), (Tool::Text, icons::TEXT, "Add text", "T")]);
                     let fields = self.nav_ver == self.ver && !self.nav.fields.is_empty();
                     note(ui, if fields { "Green areas on the page can be filled in. Tab goes to the next one." } else { "This PDF has no fields to fill in. Use Add text to write on it." });
                 }
                 Panel::Redact => {
-                    self.tool_rows(ui, &[(Tool::Redact, icons::REDACT, RED, "Mark areas", "X")]);
-                    if icons::row(ui, icons::FIND, GRAY, "Find words to mark", "Ctrl+F", self.find_open).clicked() { self.find_open = true; }
+                    self.tool_rows(ui, &[(Tool::Redact, icons::REDACT, "Mark areas", "X")]);
+                    if icons::row(ui, icons::FIND, "Find words to mark", "Ctrl+F", self.find_open).clicked() { self.find_open = true; }
                     note(ui, "Drag over what should go, then press Remove at the bottom. It is deleted from the PDF for good.");
                 }
                 Panel::Convert => {
-                    for (to, i, c, n) in [(To::Word, icons::CONVERT, BLUE, "To Word…"), (To::Text, icons::TEXT, GRAY, "To text…"), (To::Png, icons::PICTURE, ACCENT, "To PNG images…"), (To::Jpeg, icons::PICTURE, AMBER, "To JPEG images…"), (To::Pdf, icons::EXTRACT, RED, "Some pages to a PDF…")] {
-                        if icons::row(ui, i, c, n, "", false).clicked() { self.ask_convert(to); }
+                    for (to, i, n) in [(To::Word, icons::CONVERT, "To Word…"), (To::Text, icons::TEXT, "To text…"), (To::Png, icons::PICTURE, "To PNG images…"), (To::Jpeg, icons::PICTURE, "To JPEG images…"), (To::Pdf, icons::EXTRACT, "Some pages to a PDF…")] {
+                        if icons::row(ui, i, n, "", false).clicked() { self.ask_convert(to); }
                     }
                 }
                 Panel::Create => {
-                    if icons::row(ui, icons::PICTURE, ACCENT, "From pictures…", "", false).clicked()
+                    if icons::row(ui, icons::PICTURE, "From pictures…", "", false).clicked()
                         && let Some(f) = rfd::FileDialog::new().add_filter("Pictures", convert::IMAGES).pick_files() { self.request_open(f); }
-                    if icons::row(ui, icons::CREATE, BLUE, "From a Word file…", "", false).clicked()
+                    if icons::row(ui, icons::CREATE, "From a Word file…", "", false).clicked()
                         && let Some(f) = rfd::FileDialog::new().add_filter("Word files", convert::WORD).pick_file() { self.request_open(vec![f]); }
                     note(ui, "Word files need Microsoft Word on this computer.");
                 }
@@ -206,9 +191,48 @@ impl Folio {
         });
     }
 
-    fn tool_rows(&mut self, ui: &mut egui::Ui, list: &[(Tool, icons::Icon, Color32, &str, &str)]) {
-        for (t, i, c, n, k) in list {
-            if icons::row(ui, i, *c, n, k, self.tool == *t).clicked() { self.use_tool(*t); }
+    /// Every tool, in groups of two beside each other.
+    fn tiles(&mut self, ui: &mut egui::Ui, some: bool) {
+        let gap = 6.0;
+        let width = ((ui.available_width() - gap) / 2.0).floor();
+        let mut hit = None;
+        for (group, list) in [
+            ("On the page", [(icons::EDIT, "Edit"), (icons::COMMENT, "Comment"), (icons::SIGN, "Sign"), (icons::REDACT, "Redact")].as_slice()),
+            ("Pages", &[(icons::ORGANIZE, "Organize"), (icons::OCR, "Scan (OCR)")]),
+            ("Files", &[(icons::OPEN, "Open"), (icons::CREATE, "Create"), (icons::CONVERT, "Convert"), (icons::PRINT, "Print")]),
+        ] {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| { ui.add_space(4.0); ui.label(RichText::new(group).size(12.0).weak()); });
+            ui.add_space(2.0);
+            for pair in list.chunks(2) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (icon, name) in pair {
+                        let on = some || matches!(*name, "Open" | "Create");
+                        if ui.add_enabled_ui(on, |ui| icons::tile(ui, icon, name, width).clicked()).inner { hit = Some(*name); }
+                    }
+                });
+                ui.add_space(gap - ui.spacing().item_spacing.y);
+            }
+        }
+        match hit {
+            Some("Edit") => self.show_panel(Panel::Edit),
+            Some("Comment") => self.show_panel(Panel::Comment),
+            Some("Sign") => self.show_panel(Panel::Sign),
+            Some("Redact") => self.show_panel(Panel::Redact),
+            Some("Organize") => self.show_panel(Panel::Organize),
+            Some("Scan (OCR)") => { self.commit_text(); self.open_ocr(); }
+            Some("Open") => self.ask_open(),
+            Some("Create") => self.show_panel(Panel::Create),
+            Some("Convert") => self.show_panel(Panel::Convert),
+            Some("Print") => self.ask_print(),
+            _ => {}
+        }
+    }
+
+    fn tool_rows(&mut self, ui: &mut egui::Ui, list: &[(Tool, icons::Icon, &str, &str)]) {
+        for (t, i, n, k) in list {
+            if icons::row(ui, i, n, k, self.tool == *t).clicked() { self.use_tool(*t); }
         }
     }
 
@@ -220,19 +244,19 @@ impl Folio {
     fn organize(&mut self, ui: &mut egui::Ui) {
         let (n, len) = (self.cur, self.pages.len());
         ui.horizontal(|ui| { ui.add_space(10.0); ui.label(RichText::new(format!("Page {} of {len}", n + 1)).weak()); });
-        if icons::row(ui, icons::TURN, ACCENT, "Rotate right", "", false).clicked() { self.edit(|d| edit::rotate(d, n, 90)); }
-        if icons::row(ui, icons::TURN_LEFT, ACCENT, "Rotate left", "", false).clicked() { self.edit(|d| edit::rotate(d, n, -90)); }
-        ui.add_enabled_ui(n > 0, |ui| if icons::row(ui, icons::UP, BLUE, "Move up", "", false).clicked() { self.move_page(n, n - 1); });
-        ui.add_enabled_ui(n + 1 < len, |ui| if icons::row(ui, icons::DOWN, BLUE, "Move down", "", false).clicked() { self.move_page(n, n + 1); });
-        ui.add_enabled_ui(len > 1, |ui| if icons::row(ui, icons::DELETE, RED, "Delete page", "", false).clicked() { self.edit(|d| edit::delete(d, n)); });
-        if icons::row(ui, icons::CREATE, VIOLET, "Insert PDF after…", "", false).clicked()
+        if icons::row(ui, icons::TURN, "Rotate right", "", false).clicked() { self.edit(|d| edit::rotate(d, n, 90)); }
+        if icons::row(ui, icons::TURN_LEFT, "Rotate left", "", false).clicked() { self.edit(|d| edit::rotate(d, n, -90)); }
+        ui.add_enabled_ui(n > 0, |ui| if icons::row(ui, icons::UP, "Move up", "", false).clicked() { self.move_page(n, n - 1); });
+        ui.add_enabled_ui(n + 1 < len, |ui| if icons::row(ui, icons::DOWN, "Move down", "", false).clicked() { self.move_page(n, n + 1); });
+        ui.add_enabled_ui(len > 1, |ui| if icons::row(ui, icons::DELETE, "Delete page", "", false).clicked() { self.edit(|d| edit::delete(d, n)); });
+        if icons::row(ui, icons::CREATE, "Insert PDF after…", "", false).clicked()
             && let Some(p) = dialog().pick_file() {
             match std::fs::read(p) {
                 Ok(b) => self.edit(|d| edit::insert(d, n, &b).map(|_| ())),
                 Err(e) => self.msg = e.to_string(),
             }
         }
-        if icons::row(ui, icons::EXTRACT, AMBER, "Extract pages…", "", false).clicked() { self.ask_convert(To::Pdf); }
+        if icons::row(ui, icons::EXTRACT, "Extract pages…", "", false).clicked() { self.ask_convert(To::Pdf); }
         note(ui, "These change the file. To turn a page only for reading, use the round arrow on the right.");
     }
 
@@ -245,31 +269,33 @@ impl Folio {
         }
     }
 
-    /// The tools used most, always within reach beside the page.
-    pub fn quick(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(12.0);
-        egui::Frame::popup(ui.style()).corner_radius(9).inner_margin(3).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            for (t, i, n, k) in [
-                (Tool::Select, icons::SELECT, "Select", "V: select text, follow links, fill in fields"),
-                (Tool::Highlight, icons::HIGHLIGHT, "Highlight", "H"),
-                (Tool::Pen, icons::PEN, "Draw", "P"),
-                (Tool::Rect, icons::BOX, "Box", "R"),
-                (Tool::Text, icons::TEXT, "Add text", "T"),
-            ] {
-                if icons::button(ui, i, n, k, self.tool == t).clicked() { self.use_tool(t); }
-            }
-            let hint = if self.signature.is_some() { "Place your signature on the page" } else { "Draw a signature or use a picture of it" };
-            if icons::button(ui, icons::SIGN, "Sign", hint, self.placing.is_some()).clicked() {
-                if self.signature.is_some() { self.commit_text(); self.place(None); } else { self.new_signature(); }
-            }
-        });
-        if !self.back.is_empty() {
-            ui.add_space(8.0);
-            egui::Frame::popup(ui.style()).corner_radius(9).inner_margin(3).show(ui, |ui| {
-                if icons::button(ui, icons::BACK, "Back", "Alt+Left: return to where you were", false).clicked() { self.go_back(); }
+    /// The tools used most, always within reach below the page.
+    pub fn dock(&mut self, ctx: &egui::Context, desk: Rect) {
+        let area = egui::Area::new(egui::Id::unique("dock")).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(desk.center_bottom() - vec2(0.0, 10.0));
+        area.show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).corner_radius(12).inner_margin(4).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if !self.back.is_empty() {
+                        if icons::button(ui, icons::BACK, "Back", "Alt+Left: return to where you were", false).clicked() { self.go_back(); }
+                        ui.separator();
+                    }
+                    for (t, i, n, k) in [
+                        (Tool::Select, icons::SELECT, "Select", "V: select text, follow links, fill in fields"),
+                        (Tool::Highlight, icons::HIGHLIGHT, "Highlight", "H"),
+                        (Tool::Pen, icons::PEN, "Draw", "P"),
+                        (Tool::Rect, icons::BOX, "Box", "R"),
+                        (Tool::Text, icons::TEXT, "Add text", "T"),
+                    ] {
+                        if icons::button(ui, i, n, k, self.tool == t).clicked() { self.use_tool(t); }
+                    }
+                    let hint = if self.signature.is_some() { "Place your signature on the page" } else { "Draw a signature or use a picture of it" };
+                    if icons::button(ui, icons::SIGN, "Sign", hint, self.placing.is_some()).clicked() {
+                        if self.signature.is_some() { self.commit_text(); self.place(None); } else { self.new_signature(); }
+                    }
+                });
             });
-        }
+        });
     }
 
     /// Pages and contents, then turning pages and zoom, at the right edge.
@@ -345,7 +371,7 @@ impl Folio {
         let left = 6.0 + self.msg.len() as f64 * 0.07 - (now - self.said.1);
         if left <= 0.0 { self.msg.clear(); return; }
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
-        let area = egui::Area::new(egui::Id::unique("toast")).order(egui::Order::Foreground).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(desk.center_bottom() - vec2(0.0, 66.0));
+        let area = egui::Area::new(egui::Id::unique("toast")).order(egui::Order::Foreground).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(desk.center_bottom() - vec2(0.0, if self.pages.is_empty() { 20.0 } else { 106.0 }));
         area.show(ctx, |ui| {
             egui::Frame::NONE.fill(Color32::from_gray(38)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 7)).show(ui, |ui| {
                 ui.visuals_mut().override_text_color = Some(Color32::from_gray(240));
@@ -362,11 +388,11 @@ impl Folio {
         });
     }
 
-    /// Choices of the tool in use, floating over the bottom of the page. Nothing is shown for a tool without any.
+    /// Choices of the tool in use, floating above the dock. Nothing is shown for a tool without any.
     pub fn options(&mut self, ctx: &egui::Context, desk: Rect) {
         let colors = matches!(self.tool, Tool::Highlight | Tool::Pen | Tool::Rect | Tool::Text);
         if self.placing.is_none() && self.editing.is_none() && !colors && self.tool != Tool::Redact { return; }
-        let area = egui::Area::new(egui::Id::unique("tools")).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(desk.center_bottom() - vec2(0.0, 14.0));
+        let area = egui::Area::new(egui::Id::unique("tools")).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(desk.center_bottom() - vec2(0.0, 58.0));
         area.show(ctx, |ui| {
             egui::Frame::popup(ui.style()).corner_radius(12).show(ui, |ui| {
                 ui.horizontal(|ui| {

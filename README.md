@@ -64,18 +64,19 @@ deleting annotations, passwords, tabs, watermark and page numbers, compare.
 
 ## The window
 
-Tools are on the left, and pages and page controls are on the right.
+Tools are on the left, the ones used most are below the page, and pages and page controls are on the right.
 
-- **Top:** the menu (three lines) with files, windows and updates, then **All tools**, **Edit**, **Convert** and
-  **Sign**. Undo, redo, save, print and find are on the right.
-- **Left:** the tools panel. Choose a tool to see its parts, and use the arrow to return. Click the open heading on
-  top, or the cross, to close the panel. The small bar beside the page holds the tools used most.
+- **Top:** the menu (three lines) with files, windows and updates, then a switch for the tools panel: **Tools**,
+  **Edit**, **Comment**, **Organize**, **Sign** and **Convert**. Undo, redo, save, print and find are on the right.
+- **Left:** the tools panel. **Tools** shows everything as tiles. Choose one to see its parts, and use the arrow to
+  return. Click the part of the switch in use, or the cross, to close the panel.
+- **Below the page:** the dock, with the tools used most. The choices of the tool in use, such as colors, are above it.
 - **Right:** page thumbnails and contents on top. Below are the page number, previous and next, turn page, fit and
   zoom. Click the percentage for fixed sizes.
 
 **Turn page** (Ctrl+R) turns the page you are reading and leaves the file alone. Right-click it, or use the menu, for the
 other direction and for all pages. The turn is forgotten when the PDF is closed, and a page turns back when you type
-on it. **Organize pages > Rotate** changes the file.
+on it. **Organize > Rotate** changes the file.
 
 ## Links and contents
 
@@ -84,7 +85,7 @@ web and mail addresses open in your usual program. Folio does not open links tha
 or run scripts, and says so. Addresses that are only printed as text are not links.
 
 If the PDF has bookmarks, the **Contents** button at the top right shows them. The current section is green, and the
-arrows fold and unfold. The **Back** arrow beside the page, or Alt+Left, returns to where you were.
+arrows fold and unfold. The **Back** arrow in the dock, or Alt+Left, returns to where you were.
 
 ## Forms and signature
 
@@ -92,7 +93,7 @@ Fields you can fill in are tinted green. With the Select tool, click a text box 
 button to set it, and click a list to choose. Tab goes to the next text box or list, Shift+Tab to the one before,
 Enter finishes a one-line box, and Esc leaves it unchanged.
 
-**Sign** beside the page makes a signature: draw it, or use a photo or scan of it, and Folio removes the paper.
+**Sign** in the dock makes a signature: draw it, or use a photo or scan of it, and Folio removes the paper.
 Then drag it into place, drag the green dot to resize it, and press **Place here** or Enter. Clicking an empty
 signature field puts it there. The signature is remembered only until you close Folio.
 

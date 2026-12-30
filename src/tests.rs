@@ -565,7 +565,7 @@ fn find_the_tools() {
     use crate::ui::Panel;
     let f = file("panel", &["one", "two", "three"]);
     let mut r = Robot::new(f.clone());
-    for (name, p) in [("Edit a PDF", Panel::Edit), ("Add comments", Panel::Comment), ("Organize pages", Panel::Organize), ("Fill and sign", Panel::Sign), ("Redact", Panel::Redact), ("Create a PDF", Panel::Create)] {
+    for (name, p) in [("Edit", Panel::Edit), ("Comment", Panel::Comment), ("Organize", Panel::Organize), ("Sign", Panel::Sign), ("Convert", Panel::Convert), ("Redact", Panel::Redact), ("Create", Panel::Create)] {
         r.press(name);
         assert_eq!(r.app.panel, p);
         r.icon("Back to all tools");
@@ -575,8 +575,7 @@ fn find_the_tools() {
     r.press("To text…");
     assert!(matches!(r.app.dialog, Some(dialogs::Dialog::Convert { to: To::Text, .. })));
     r.press("Cancel");
-    r.press("All tools");
-    r.press("Organize pages");
+    r.press("Organize");
     r.press("Move down");
     r.settle();
     assert!(text(r.app.bytes.as_ref().unwrap(), 0).contains("two"));
@@ -621,7 +620,7 @@ fn ocr_from_the_window() {
     r.settle();
     std::fs::remove_file(before).unwrap();
     assert!(r.app.dirty && r.app.path.is_none() && r.app.turns == [0]);
-    r.press("Scan and OCR");
+    r.press("Scan (OCR)");
     r.press("Recognize");
     for _ in 0..500 {
         r.frame(vec![]);

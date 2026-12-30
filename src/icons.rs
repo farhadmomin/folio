@@ -1,5 +1,5 @@
 //! Folio's own line icons, drawn on a grid of 20 by 20, and the buttons that carry them.
-use eframe::egui::{self, Align2, Color32, FontId, Rect, Response, Sense, Shape, Stroke, Ui, Role, WidgetInfo, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Role, WidgetInfo, pos2, vec2};
 
 /// "M" starts a line, "Z" closes it, "F" starts a filled shape, "O x,y,r" is a circle, "D x,y,r" a dot
 /// and "A x,y,r,from,to" adds an arc in degrees, clockwise from the right.
@@ -13,6 +13,7 @@ pub const BOX: Icon = "M 3.5,5 16.5,5 16.5,15 3.5,15 Z";
 pub const TEXT: Icon = "M 4,6 4,4 16,4 16,6 M 10,4 10,16.5 M 7.5,16.5 12.5,16.5";
 pub const SIGN: Icon = "M 3,12.5 A 5.5,7.5,3,150,390 A 9,13,1.6,200,20 A 12.5,11,2,180,360 A 16,12,1.5,180,60 M 3,17 17,17";
 pub const SAVE: Icon = "M 3.5,3.5 13.5,3.5 16.5,6.5 16.5,16.5 3.5,16.5 Z M 6.5,3.5 6.5,7.5 12.5,7.5 12.5,3.5 M 6.5,16.5 6.5,11.5 13.5,11.5 13.5,16.5";
+pub const OPEN: Icon = "M 3,16 3,4.5 8,4.5 9.8,6.8 15.5,6.8 15.5,9 M 3,16 5.8,9 18,9 15.2,16 Z";
 pub const PRINT: Icon = "M 6,7 6,3 14,3 14,7 M 6,14 3,14 3,7 17,7 17,14 14,14 M 6,11.5 14,11.5 14,17 6,17 Z";
 pub const UNDO: Icon = "M 7,4 3.5,7.5 7,11 M 3.5,7.5 12,7.5 A 12,11.5,4,270,450 8,15.5";
 pub const REDO: Icon = "M 13,4 16.5,7.5 13,11 M 16.5,7.5 8,7.5 A 8,11.5,4,270,90 12,15.5";
@@ -107,26 +108,49 @@ pub fn button(ui: &mut Ui, icon: Icon, name: &str, hint: &str, selected: bool) -
     resp.on_hover_text(hint.clone()).on_disabled_hover_text(hint)
 }
 
-/// A line in the tools panel: icon, name, and a key or arrow on the right.
-pub fn row(ui: &mut Ui, icon: Icon, tint: Color32, name: &str, end: &str, selected: bool) -> Response {
+/// Green like the app's own icon, and red only for what takes something away.
+fn tint(icon: Icon) -> Color32 {
+    if icon == DELETE || icon == REDACT { Color32::from_rgb(208, 72, 66) } else { crate::ACCENT }
+}
+
+/// A tool on the first page of the tools panel: its icon above its name.
+pub fn tile(ui: &mut Ui, icon: Icon, name: &str, width: f32) -> Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 62.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), name));
+    let v = ui.visuals();
+    let lit = resp.hovered() || resp.has_focus();
+    let edge = if lit { crate::ACCENT } else { Color32::TRANSPARENT };
+    ui.painter().rect(r, 10.0, v.faint_bg_color, Stroke::new(1.0, edge), StrokeKind::Inside);
+    paint(ui.painter(), Rect::from_center_size(pos2(r.center().x, r.top() + 23.0), vec2(22.0, 22.0)), tint(icon), icon);
+    ui.painter().text(pos2(r.center().x, r.bottom() - 15.0), Align2::CENTER_CENTER, name, FontId::proportional(12.5), v.text_color());
+    resp
+}
+
+/// A line in the tools panel: icon, name, and a key on the right.
+pub fn row(ui: &mut Ui, icon: Icon, name: &str, end: &str, selected: bool) -> Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), selected, name));
     let c = back(ui, r, &resp, selected);
-    paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), vec2(20.0, 20.0)), tint, icon);
+    paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), vec2(20.0, 20.0)), tint(icon), icon);
     ui.painter().text(pos2(r.left() + 42.0, r.center().y), Align2::LEFT_CENTER, name, FontId::proportional(13.5), c);
     ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, end, FontId::proportional(11.5), ui.visuals().weak_text_color());
     resp
 }
 
-/// A heading in the top bar, underlined while its tools are open.
+/// One part of the switch in the top bar. The part in use is raised.
 pub fn tab(ui: &mut Ui, name: &str, selected: bool) -> Response {
     let v = ui.visuals();
-    let text = ui.painter().layout_no_wrap(name.into(), FontId::proportional(14.0), if selected { v.strong_text_color() } else { v.text_color() });
-    let (r, resp) = ui.allocate_exact_size(vec2(text.size().x + 20.0, ui.available_height().max(28.0)), Sense::click());
+    let color = if selected { v.selection.stroke.color } else { v.text_color() };
+    let text = ui.painter().layout_no_wrap(name.into(), FontId::proportional(13.5), color);
+    let (r, resp) = ui.allocate_exact_size(vec2(text.size().x + 20.0, 26.0), Sense::click());
     resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), selected, name));
-    if resp.hovered() || resp.has_focus() { ui.painter().rect_filled(Rect::from_center_size(r.center(), vec2(r.width(), 28.0)), 6.0, ui.visuals().widgets.hovered.weak_bg_fill); }
+    let v = ui.visuals();
+    if selected {
+        ui.painter().rect_filled(r, 7.0, v.selection.bg_fill);
+    } else if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(r, 7.0, v.widgets.hovered.weak_bg_fill);
+    }
     let at = Align2::CENTER_CENTER.align_size_within_rect(text.size(), r).min;
     ui.painter().galley(at, text, Color32::PLACEHOLDER);
-    if selected { ui.painter().hline(r.left() + 10.0..=r.right() - 10.0, r.bottom() - 1.5, Stroke::new(2.5, crate::ACCENT)); }
     resp
 }
