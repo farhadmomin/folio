@@ -608,11 +608,19 @@ fn ocr_from_the_window() {
     let names = convert::image_names(&dir, "photo", &[0], To::Jpeg).unwrap();
     convert::images(&b, &[0], &names, 200.0, &AtomicUsize::new(0), &AtomicBool::new(false)).unwrap();
     // Opening a picture makes a new, unsaved PDF.
-    let ctx = egui::Context::default();
-    let app = Folio::new(&ctx, Some(names[0].clone()));
-    let mut r = Robot { ctx, app, time: 0.0, labels: vec![] };
+    let before = file("photo", &["one page"]);
+    let mut r = Robot::new(before.clone());
+    r.key(egui::Key::R, egui::Modifiers::COMMAND);
+    assert_eq!(r.app.turns, [1]);
+    r.app.request_open(vec![names[0].clone()]);
+    for _ in 0..500 {
+        r.frame(vec![]);
+        if r.app.work.is_none() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     r.settle();
-    assert!(r.app.dirty && r.app.path.is_none());
+    std::fs::remove_file(before).unwrap();
+    assert!(r.app.dirty && r.app.path.is_none() && r.app.turns == [0]);
     r.press("Scan and OCR");
     r.press("Recognize");
     for _ in 0..500 {

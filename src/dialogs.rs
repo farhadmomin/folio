@@ -326,6 +326,7 @@ impl Folio {
                 if self.show(Arc::new(b)) {
                     (self.undo, self.redo, self.path, self.dirty) = (vec![], vec![], None, true);
                     (self.cur, self.goto) = (0, Some(0));
+                    self.turns.fill(0);
                     self.msg = "Converted. Save to keep the PDF.".into();
                 }
             }
