@@ -64,7 +64,7 @@ deleting annotations, passwords, tabs, watermark and page numbers, compare.
 
 ## The window
 
-The layout follows today's Acrobat, with Folio's own icons and colors.
+Tools are on the left, and pages and page controls are on the right.
 
 - **Top:** the menu (three lines) with files, windows and updates, then **All tools**, **Edit**, **Convert** and
   **Sign**. Undo, redo, save, print and find are on the right.
