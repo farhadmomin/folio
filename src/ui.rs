@@ -273,7 +273,7 @@ impl Folio {
 
     fn organize(&mut self, ui: &mut egui::Ui) {
         let (n, len) = (self.cur, self.pages.len());
-        ui.horizontal(|ui| { ui.add_space(10.0); ui.label(RichText::new(format!("Page {} of {len}", n + 1)).weak()); });
+        ui.horizontal(|ui| { ui.add_space(10.0); ui.label(RichText::new(format!("Page {}", n + 1)).weak()); });
         if icons::row(ui, icons::TURN, "Rotate right", "", false).clicked() { self.arrange(|d| edit::rotate(d, n, 90)); }
         if icons::row(ui, icons::TURN_LEFT, "Rotate left", "", false).clicked() { self.arrange(|d| edit::rotate(d, n, -90)); }
         ui.add_enabled_ui(n > 0, |ui| if icons::row(ui, icons::UP, "Move up", "", false).clicked() { self.move_page(n, n - 1); });

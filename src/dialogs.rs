@@ -2,6 +2,7 @@
 use crate::convert::{self, To};
 use crate::pick::{From, Pick, Subset};
 use crate::print::{By, Order, Poster, Scale, Turn};
+use hayro::hayro_interpret::util::TransformExt;
 use crate::{Bytes, Folio, edit, engine, icons, ocr, print, running, running::Kind as Running, word};
 use eframe::egui::{self, RichText};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -839,23 +840,35 @@ pub fn document(bytes: &Bytes, pages: &[usize], to: To, done: &AtomicUsize, canc
     let pdf = engine::open(bytes)?;
     let cache = hayro::RenderCache::new();
     let (mut all, mut sheets) = (vec![], vec![]);
+    // Word files also get fonts and links.
+    let mut book = word::Book::default();
+    let doc = if to == To::Word { edit::load(bytes).ok() } else { None };
+    let ids = doc.as_ref().map(edit::pages).unwrap_or_default();
+    let links = if to == To::Word { crate::links::read(bytes).links } else { Default::default() };
     for &p in pages {
         if cancel.load(Ordering::Relaxed) {
             return Err("Conversion cancelled.".into());
         }
         let page = pdf.pages().get(p).ok_or("Page not found")?;
         if to == To::Word {
-            sheets.push(word::sheet(page, &cache));
+            let told = match (&doc, ids.get(p)) {
+                (Some(d), Some(id)) => crate::retype::told(d, page, *id, &mut book.faces),
+                _ => Default::default(),
+            };
+            let tf = page.initial_transform(true).to_kurbo();
+            let web = |l: &crate::links::Link| if let crate::links::Target::Web(u) = &l.to { Some((crate::links::on_screen(l.r, tf), u.clone())) } else { None };
+            let links: Vec<_> = links.get(&p).into_iter().flatten().filter_map(web).collect();
+            sheets.push(word::read(page, &cache, &told, &links, &mut book));
         } else {
             all.push(engine::text_of(page));
         }
         done.fetch_add(1, Ordering::Relaxed);
     }
-    let empty = if to == To::Word { sheets.iter().all(|s| s.scan || s.blocks.is_empty()) } else { all.iter().flatten().all(|c| c.s.trim().is_empty()) };
+    let empty = if to == To::Word { sheets.iter().all(|s| s.scan || s.empty()) } else { all.iter().flatten().all(|c| c.s.trim().is_empty()) };
     if empty {
         return Err("These pages hold no text. If they are scans, run OCR first.".into());
     }
-    Ok(if to == To::Word { word::docx(sheets) } else { convert::text(&all) })
+    Ok(if to == To::Word { crate::docx::docx(sheets, book) } else { convert::text(&all) })
 }
 
 /// The name of a setting, level with the choices beside it.

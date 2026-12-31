@@ -5,7 +5,7 @@ use hayro::RenderCache;
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, metadata::Orientation};
 use lopdf::{Document, Object, Stream, dictionary};
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -84,75 +84,11 @@ pub fn images(bytes: &Arc<Vec<u8>>, pages: &[usize], names: &[PathBuf], dpi: f32
     Ok(())
 }
 
-struct Line {
-    s: String,
-    r: [f32; 4],
-    size: f32,
-}
-
-fn lines(t: &[Ch]) -> Vec<Line> {
-    let mut out: Vec<Line> = vec![];
-    let mut fresh = true;
-    for c in t {
-        if c.s == "\n" {
-            fresh = true;
-            continue;
-        }
-        if fresh {
-            out.push(Line { s: String::new(), r: c.r, size: 0.0 });
-            fresh = false;
-        }
-        let l = out.last_mut().unwrap();
-        l.s.push_str(&c.s);
-        l.r = [l.r[0].min(c.r[0]), l.r[1].min(c.r[1]), l.r[2].max(c.r[2]), l.r[3].max(c.r[3])];
-        l.size = l.size.max((c.r[3] - c.r[1]) / 1.02);
-    }
-    out.retain(|l| !l.s.trim().is_empty());
-    out
-}
-
-/// Join lines that belong to one paragraph. Returns (text, type size, area).
-/// `edge` is the right side of the table cell that holds the text, if any.
-pub fn paragraphs(t: &[Ch], edge: Option<f32>) -> Vec<(String, f32, [f32; 4])> {
-    let ls = lines(t);
-    let right = ls.iter().fold(0.0f32, |a, l| a.max(l.r[2]));
-    let mut out: Vec<(String, f32, [f32; 4])> = vec![];
-    for (i, l) in ls.iter().enumerate() {
-        let joins = i > 0 && {
-            let p = &ls[i - 1];
-            let step = l.r[1] - p.r[1];
-            let same_size = (l.size - p.size).abs() < p.size * 0.12;
-            let full = match edge {
-                // In a narrow cell, a line is full if the next word would not have fit.
-                Some(e) => {
-                    let (n, first) = (l.s.trim().chars().count(), l.s.split_whitespace().next().map_or(0, |w| w.chars().count()));
-                    p.r[2] + (l.r[2] - l.r[0]) * (first + 1) as f32 / n.max(1) as f32 > e - 3.0
-                }
-                None => p.r[2] > right - (right - p.r[0]) * 0.18,
-            };
-            let indented = l.r[0] > p.r[0] + l.size * 0.8;
-            same_size && full && !indented && step > 0.0 && step < l.size * 1.7
-        };
-        let s = l.s.trim();
-        match out.last_mut() {
-            Some(p) if joins => {
-                let split = p.0.ends_with('-') && s.starts_with(|c: char| c.is_lowercase());
-                if split {
-                    p.0.pop();
-                } else {
-                    p.0.push(' ');
-                }
-                p.0.push_str(s);
-                p.2 = [p.2[0].min(l.r[0]), p.2[1].min(l.r[1]), p.2[2].max(l.r[2]), p.2[3].max(l.r[3])];
-            }
-            _ => out.push((s.to_string(), l.size, l.r)),
-        }
-    }
-    out
-}
-
 pub fn text(pages: &[Vec<Ch>]) -> Vec<u8> {
-    let page = |t: &Vec<Ch>| lines(t).iter().map(|l| l.s.trim().to_string()).collect::<Vec<_>>().join("\r\n");
+    let page = |t: &Vec<Ch>| {
+        let s: String = t.iter().map(|c| c.s.as_str()).collect();
+        s.split('\n').map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\r\n")
+    };
     pages.iter().map(page).collect::<Vec<_>>().join("\r\n\r\n").into_bytes()
 }
 
@@ -176,16 +112,20 @@ pub fn zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let (mut out, mut dir): (Vec<u8>, Vec<u8>) = (vec![], vec![]);
     for (name, data) in files {
         let at = out.len() as u32;
-        let mut head: Vec<u8> = vec![20, 0, 0, 0, 0, 0, 0, 0, 0x21, 0];
+        // Pictures are small already.
+        let plain = name.ends_with(".xml") || name.ends_with(".rels");
+        let mut small = flate2::write::DeflateEncoder::new(vec![], flate2::Compression::default());
+        let small = if plain && small.write_all(data).is_ok() { small.finish().ok() } else { None };
+        let mut head: Vec<u8> = vec![20, 0, 0, 0, if small.is_some() { 8 } else { 0 }, 0, 0, 0, 0x21, 0];
         head.extend(crc32fast::hash(data).to_le_bytes());
-        head.extend((data.len() as u32).to_le_bytes());
+        head.extend((small.as_ref().unwrap_or(data).len() as u32).to_le_bytes());
         head.extend((data.len() as u32).to_le_bytes());
         head.extend((name.len() as u16).to_le_bytes());
         head.extend([0, 0]);
         out.extend(b"PK\x03\x04");
         out.extend(&head);
         out.extend(name.as_bytes());
-        out.extend(data);
+        out.extend(small.as_ref().unwrap_or(data));
         dir.extend(b"PK\x01\x02\x14\x00");
         dir.extend(&head);
         dir.extend([0; 10]);

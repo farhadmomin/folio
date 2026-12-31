@@ -4,10 +4,13 @@ mod certify;
 mod compare;
 mod convert;
 mod dialogs;
+mod docx;
 mod edit;
 mod engine;
+mod fonts;
 mod forms;
 mod icons;
+mod layout;
 mod links;
 mod notes;
 mod outline;
@@ -155,6 +158,8 @@ struct Folio {
     goto: Option<usize>,
     /// How far down the page to go, in page points.
     goto_y: f32,
+    /// How far the arrow keys move the pages, in points on the screen.
+    push: Vec2,
     /// How far down the current page the view starts.
     top: f32,
     /// Places left by following a link or bookmark.
@@ -265,6 +270,7 @@ impl Folio {
             cur: 0,
             goto: None,
             goto_y: 0.0,
+            push: Vec2::ZERO,
             top: 0.0,
             back: vec![],
             nav: Default::default(),
@@ -906,6 +912,9 @@ impl Folio {
         let last = self.pages.len().saturating_sub(1);
         if hit(Modifiers::NONE, Key::PageDown) { self.goto = Some((self.cur + 1).min(last)); }
         if hit(Modifiers::NONE, Key::PageUp) { self.goto = Some(self.cur.saturating_sub(1)); }
+        for (k, by) in [(Key::ArrowDown, vec2(0.0, 1.0)), (Key::ArrowUp, vec2(0.0, -1.0)), (Key::ArrowRight, vec2(1.0, 0.0)), (Key::ArrowLeft, vec2(-1.0, 0.0))] {
+            if hit(Modifiers::NONE, k) { self.push += by * 70.0; }
+        }
         if hit(Modifiers::NONE, Key::Home) { self.goto = Some(0); }
         if hit(Modifiers::NONE, Key::End) { self.goto = Some(last); }
         for (k, t) in [(Key::V, Tool::Select), (Key::H, Tool::Highlight), (Key::P, Tool::Pen), (Key::R, Tool::Rect), (Key::T, Tool::Text), (Key::W, Tool::Cover), (Key::E, Tool::Edit), (Key::X, Tool::Redact), (Key::U, Tool::Underline), (Key::K, Tool::Strike), (Key::N, Tool::Note), (Key::S, Tool::Stamp), (Key::M, Tool::Distance), (Key::A, Tool::Area)] {
@@ -1027,8 +1036,16 @@ impl Folio {
         self.view = avail.y / z;
         let total = sizes.iter().map(|s| s[1] * z + gap).sum::<f32>() + gap + 60.0;
         let ppp = ui.ctx().pixels_per_point();
+        let push = std::mem::take(&mut self.push);
+        if push.x != 0.0 && maxw * z + 32.0 <= avail.x {
+            // The whole width is on the screen, so left and right turn to the next page.
+            self.goto = Some(if push.x > 0.0 { (self.cur + 1).min(sizes.len().saturating_sub(1)) } else { self.cur.saturating_sub(1) });
+        }
+        // There is room for the bar beside the pages.
+        ui.spacing_mut().scroll.floating_allocated_width = 0.0;
         egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
             let (area, _) = ui.allocate_exact_size(vec2((maxw * z + 32.0).max(avail.x), total), Sense::hover());
+            if push != Vec2::ZERO { ui.scroll_with_delta(-push); }
             let clip = ui.clip_rect();
             let mut y = area.top() + gap;
             let mut best = (f32::MAX, 0);
@@ -1283,6 +1300,11 @@ fn theme(ctx: &egui::Context) {
             v.faint_bg_color = if dark { Color32::from_gray(38) } else { Color32::from_gray(243) };
             v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             s.spacing.button_padding = vec2(9.0, 5.0);
+            // Scroll bars can always be seen, and are large enough to grab.
+            let b = &mut s.spacing.scroll;
+            (b.bar_width, b.floating_width, b.floating_allocated_width, b.handle_min_length) = (12.0, 7.0, 9.0, 40.0);
+            (b.dormant_background_opacity, b.active_background_opacity) = (0.25, 0.4);
+            (b.dormant_handle_opacity, b.active_handle_opacity) = (0.45, 0.6);
         });
     }
 }

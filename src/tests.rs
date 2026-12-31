@@ -410,7 +410,7 @@ fn conversions() {
     let run = |pages: &[usize], to| dialogs::document(&b, pages, to, &AtomicUsize::new(0), &AtomicBool::new(false));
     assert_eq!(String::from_utf8(run(&[1, 0], To::Text).unwrap()).unwrap(), "Second page\r\n\r\nFirst & <page>");
     let docx = run(&[0, 1], To::Word).unwrap();
-    assert!(String::from_utf8_lossy(&docx).contains("First &amp; &lt;page&gt;"));
+    assert!(inside_zip(&docx).contains("First &amp; &lt;page&gt;"));
     if let Ok(p) = std::env::var("FOLIO_DOCX") { std::fs::write(p, docx).unwrap(); }
     assert_eq!(text(&run(&[1], To::Pdf).unwrap(), 0).trim(), "Second page");
 }
@@ -737,6 +737,25 @@ fn rich() -> Arc<Vec<u8>> {
     Arc::new(edit::save(&mut d).unwrap())
 }
 
+/// The text files in a Word file, one after the other, each with its name in front.
+fn inside_zip(z: &[u8]) -> String {
+    use std::io::Read;
+    let (mut out, mut at) = (String::new(), 0);
+    let num = |a: usize, n: usize| z[a..a + n].iter().rev().fold(0usize, |v, b| v << 8 | *b as usize);
+    while z[at..].starts_with(b"PK\x03\x04") {
+        let (size, from) = (num(at + 18, 4), at + 30 + num(at + 26, 2));
+        let name = String::from_utf8_lossy(&z[at + 30..from]);
+        let mut s = vec![];
+        if num(at + 8, 2) == 8 {
+            flate2::read::DeflateDecoder::new(&z[from..from + size]).read_to_end(&mut s).unwrap();
+            assert_eq!(s.len(), num(at + 22, 4));
+        }
+        out += &format!("\n[{name}]\n{}", String::from_utf8(s).unwrap());
+        at = from + size;
+    }
+    out
+}
+
 fn to_word(b: &Arc<Vec<u8>>, pages: &[usize]) -> Result<Vec<u8>, String> {
     dialogs::document(b, pages, To::Word, &AtomicUsize::new(0), &AtomicBool::new(false))
 }
@@ -745,23 +764,20 @@ fn to_word(b: &Arc<Vec<u8>>, pages: &[usize]) -> Result<Vec<u8>, String> {
 fn word_keeps_pictures_and_tables() {
     use crate::word::Block;
     let b = rich();
-    let pdf = engine::open(&b).unwrap();
-    let s = crate::word::sheet(&pdf.pages()[0], &hayro::RenderCache::new());
-    let [Block::Text(a, ..), Block::Picture(p), Block::Table(t), Block::Picture(_), Block::Text(z, ..)] = &s.blocks[..] else {
-        panic!("{} blocks", s.blocks.len())
-    };
-    assert_eq!((a.as_str(), z.as_str()), ("Report", "The end"));
+    let v = laid(&b);
+    let [Block::Text(a), Block::Picture(p), Block::Table(t), Block::Picture(_), Block::Text(z)] = &v[..] else { panic!("{:?}", kinds(&b)) };
+    assert_eq!((a.text().as_str(), z.text().as_str()), ("Report", "The end"));
     assert!((p.r[2] - p.r[0] - 200.0).abs() < 1.0 && (p.r[3] - p.r[1] - 100.0).abs() < 1.0);
     let img = image::load_from_memory(&p.data).unwrap();
     assert!(img.width().abs_diff(556) < 3 && img.height().abs_diff(278) < 3);
     let cells: Vec<_> = t
         .cells
         .iter()
-        .map(|c| (c.at, c.blocks.iter().map(|b| if let Block::Text(s, ..) = b { s.as_str() } else { "?" }).collect::<Vec<_>>().join("|")))
+        .map(|c| (c.at, c.blocks.iter().map(said).collect::<Vec<_>>().join("|")))
         .collect();
     let want = [([0, 0, 1, 2], "Prices"), ([1, 0, 1, 1], "Item"), ([1, 1, 1, 1], "Cost"), ([2, 0, 1, 1], "Red|paint"), ([2, 1, 1, 1], "12.50")];
     assert_eq!(cells, want.map(|(a, s)| (a, s.to_string())));
-    let x = String::from_utf8_lossy(&to_word(&b, &[0, 0]).unwrap()).into_owned();
+    let x = inside_zip(&to_word(&b, &[0, 0]).unwrap());
     assert_eq!((x.matches("<w:tbl>").count(), x.matches("<w:drawing>").count(), x.matches("<w:pageBreakBefore/>").count()), (2, 4, 1));
     // A scan without text still asks for OCR.
     let dir = std::env::temp_dir().join(format!("folio-scan-{}", run()));
@@ -791,9 +807,9 @@ fn word_reads_tables_and_pictures() {
     std::fs::remove_dir_all(dir).unwrap();
     let pdf = engine::open(&again).unwrap();
     assert_eq!(pdf.pages().len(), 1);
-    let s = crate::word::sheet(&pdf.pages()[0], &hayro::RenderCache::new());
-    assert!(s.blocks.iter().any(|b| matches!(b, Block::Picture(_))));
-    let t = s.blocks.iter().find_map(|b| if let Block::Table(t) = b { Some(t) } else { None }).unwrap();
+    let s = laid(&again);
+    assert!(s.iter().any(|b| matches!(b, Block::Picture(_))));
+    let t = s.iter().find_map(|b| if let Block::Table(t) = b { Some(t) } else { None }).unwrap();
     assert_eq!(t.cells.iter().map(|c| c.at).collect::<Vec<_>>(), [[0, 0, 1, 2], [1, 0, 1, 1], [1, 1, 1, 1], [2, 0, 1, 1], [2, 1, 1, 1]]);
 }
 
@@ -821,16 +837,28 @@ fn page_of(c: &str) -> Arc<Vec<u8>> {
     Arc::new(edit::save(&mut d).unwrap())
 }
 
-fn kinds(b: &Arc<Vec<u8>>) -> Vec<String> {
-    use crate::word::Block;
+/// The first page as it goes to Word.
+fn laid(b: &Arc<Vec<u8>>) -> Vec<crate::word::Block> {
     let pdf = engine::open(b).unwrap();
-    let s = crate::word::sheet(&pdf.pages()[0], &hayro::RenderCache::new());
-    let name = |b: &Block| match b {
-        Block::Text(s, ..) => s.clone(),
+    let mut book = crate::word::Book::default();
+    let mut raw = crate::word::read(&pdf.pages()[0], &hayro::RenderCache::new(), &Default::default(), &[], &mut book);
+    let area = raw.segs.iter().fold([f32::MAX, f32::MIN], |a, s| [a[0].min(s.r[0]), a[1].max(s.r[2])]);
+    crate::word::blocks(&mut raw, area, &mut book)
+}
+
+fn said(b: &crate::word::Block) -> String {
+    use crate::word::Block;
+    match b {
+        Block::Text(p) => p.text(),
         Block::Picture(_) => "PICTURE".into(),
         Block::Table(_) => "TABLE".into(),
-    };
-    s.blocks.iter().map(name).collect()
+        Block::Rule(..) => "LINE".into(),
+        Block::Columns(c) => c.parts.iter().map(|p| p.blocks.iter().map(said).collect::<Vec<_>>().join(" / ")).collect::<Vec<_>>().join(" || "),
+    }
+}
+
+fn kinds(b: &Arc<Vec<u8>>) -> Vec<String> {
+    laid(b).iter().map(said).collect()
 }
 
 #[test]
@@ -874,7 +902,7 @@ fn drawings_become_pictures() {
     for (y, s) in [(700, "Heading"), (643, "Row one"), (615, "Row two"), (587, "Row three"), (520, "A note in a box")] {
         c += &say(80, y, s);
     }
-    assert_eq!(kinds(&page_of(&c)), ["Heading", "Row one", "Row two", "Row three", "A note in a box"]);
+    assert_eq!(kinds(&page_of(&c)), ["LINE", "Heading", "Row one", "Row two", "Row three", "A note in a box"]);
 }
 
 #[test]
@@ -888,13 +916,11 @@ fn tables_without_lines() {
     };
     let cells = |c: &str| -> Vec<Vec<String>> {
         let b = page_of(c);
-        let pdf = engine::open(&b).unwrap();
-        let s = crate::word::sheet(&pdf.pages()[0], &hayro::RenderCache::new());
-        let Some(Block::Table(t)) = s.blocks.into_iter().find(|b| matches!(b, Block::Table(_))) else { return vec![] };
-        assert!(!t.lines);
-        let mut out = vec![vec![]; t.rows];
+        let Some(Block::Table(t)) = laid(&b).into_iter().find(|b| matches!(b, Block::Table(_))) else { return vec![] };
+        assert!(t.lines.is_none());
+        let mut out = vec![vec![]; t.rows.len()];
         for c in t.cells {
-            let s: Vec<_> = c.blocks.iter().map(|b| if let Block::Text(s, ..) = b { s.as_str() } else { "?" }).collect();
+            let s: Vec<_> = c.blocks.iter().map(said).collect();
             out[c.at[0]].push(s.join("|"));
         }
         out
@@ -920,6 +946,115 @@ fn tables_without_lines() {
     assert!(!kinds(&page_of(&c)).contains(&"TABLE".to_string()));
     let c = lay(&[72], 650, 14, &[&["One line"], &["Another line"], &["A third line"]]);
     assert!(!kinds(&page_of(&c)).contains(&"TABLE".to_string()));
+}
+
+/// Pages with these contents and a few fonts: F1 plain, F2 bold, F3 italic with serifs, F4 for code.
+fn pages_of(all: &[String]) -> Arc<Vec<u8>> {
+    let mut d = edit::load(&sample(&vec!["x"; all.len()])).unwrap();
+    let mut fonts = dictionary! {};
+    for (i, n) in ["Helvetica", "Helvetica-Bold", "Times-Italic", "Courier"].iter().enumerate() {
+        let f = d.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => *n, "Encoding" => "WinAnsiEncoding" });
+        fonts.set(format!("F{}", i + 1), f);
+    }
+    let fonts = d.add_object(fonts);
+    for (n, id) in d.get_pages() {
+        let c = d.add_object(Stream::new(dictionary! {}, all[n as usize - 1].as_bytes().to_vec()));
+        let p = d.get_object_mut(id).unwrap().as_dict_mut().unwrap();
+        p.set("Contents", c);
+        p.set("Resources", dictionary! { "Font" => fonts });
+    }
+    Arc::new(edit::save(&mut d).unwrap())
+}
+
+/// The text of the paragraphs in one file of a Word document, each with its marks.
+fn paragraphs(x: &str, name: &str) -> Vec<(String, String)> {
+    let part = x.split("\n[").find(|p| p.starts_with(name)).unwrap_or_default();
+    let of = |p: &str| p.split("<w:t").skip(1).filter_map(|t| t.split_once('>')?.1.split_once("</w:t>")).map(|t| t.0).collect::<String>();
+    part.split("<w:p>").skip(1).map(|p| (of(p), p.to_string())).filter(|p| !p.0.is_empty()).collect()
+}
+
+#[test]
+fn word_keeps_columns_lists_and_styles() {
+    let say = |f: &str, size: i32, x: i32, y: i32, s: &str| format!("BT /{f} {size} Tf {x} {y} Td ({s}) Tj ET ");
+    // A heading, an article in two columns, and a list.
+    let story = ["The quick brown fox jumps over the lazy", "dogs that sleep near the old river, and", "then it runs back to the hills where the", "others wait for it until the evening."];
+    let mut c = say("F2", 18, 200, 720, "A story in two columns");
+    for (k, x) in [72, 320].iter().enumerate() {
+        for i in 0..12 {
+            c += &say("F1", 11, *x, 690 - i * 13, if i % 4 == 0 && k == 1 { "In the second part, the quick brown fox" } else { story[i as usize % 4] });
+        }
+    }
+    let list = ["Milk and bread", "Six eggs", "A bag of flour"];
+    c += &say("F1", 11, 72, 520, "Below the two columns this line runs across the whole page, as a line of a letter does.");
+    c += &list.iter().enumerate().map(|(i, s)| say("F1", 11, 90, 500 - i as i32 * 16, "\\225") + &say("F1", 11, 104, 500 - i as i32 * 16, s)).collect::<String>();
+    // Styles inside a line, accents, and code.
+    c += "BT /F1 11 Tf 72 430 Td (Plain, ) Tj /F2 11 Tf (bold, ) Tj /F3 11 Tf (slanted) Tj /F1 11 Tf 0.8 0 0 rg ( and red words, caf\\351 na\\357ve.) Tj 0 g ET ";
+    c += &(say("F4", 10, 72, 400, "let x = 1;") + &say("F4", 10, 84, 388, "print\\(x\\);"));
+    let b = pages_of(&[c]);
+    let v = kinds(&b);
+    assert_eq!(v[0], "A story in two columns");
+    let (l, r) = v[1].split_once(" || ").unwrap_or_else(|| panic!("{v:?}"));
+    assert!(l.starts_with(&story.join(" ")) && r.starts_with("In the second part") && !l.contains("second"), "{l}\n{r}");
+    let x = inside_zip(&to_word(&b, &[0]).unwrap());
+    let p = paragraphs(&x, "word/document.xml");
+    let find = |s: &str| p.iter().find(|p| p.0.contains(s)).unwrap_or_else(|| panic!("no {s} in {:?}", p.iter().map(|p| &p.0).collect::<Vec<_>>()));
+    assert!(x.contains("w:cols w:num=\"2\"") && find("A story in").1.contains("<w:outlineLvl w:val=\"0\"/>"));
+    for s in list {
+        assert!(find(s).0 == s && find(s).1.contains("<w:numPr>"), "{}", find(s).1);
+    }
+    let (t, line) = find("Plain, ");
+    assert_eq!(t, "Plain, bold, slanted and red words, café naïve.");
+    let run = |s: &str| line.split("<w:r>").find(|r| r.contains(s)).unwrap();
+    assert!(run("bold").contains("<w:b/>") && !run("Plain").contains("<w:b/>"));
+    assert!(run("slanted").contains("<w:i/>") && !run("red").contains("<w:i/>"));
+    assert!(run("red").contains("w:color w:val=\"CC0000\"") && !run("Plain").contains("CC0000"));
+    // Lines of code stay apart.
+    assert_eq!((find("let x").0.as_str(), find("print").0.as_str()), ("let x = 1;", "print(x);"));
+}
+
+#[test]
+fn word_gets_headers_and_page_numbers() {
+    let say = |x: i32, y: i32, s: &str| format!("BT /F1 11 Tf {x} {y} Td ({s}) Tj ET ");
+    let long = "This line of text is about as wide as the page, so that it looks like a book.";
+    let page = |top: &str, foot: &str, i: usize| {
+        let body: String = (0..20).map(|k| say(72, 680 - k * 14, long)).collect();
+        say(72, 750, top) + &say(300, 40, foot) + &body + &say(72, 380, &format!("Only on page {i}"))
+    };
+    let foot = |x: &str| paragraphs(x, "word/footer").into_iter().chain((1..9).flat_map(|n| paragraphs(x, &format!("word/footer{n}.xml")))).map(|p| p.1).collect::<String>();
+    // Every page has a header and a number.
+    let b = pages_of(&(1..=6).map(|i| page("A small book", &format!("Page {i}"), i)).collect::<Vec<_>>());
+    let x = inside_zip(&to_word(&b, &[0, 1, 2, 3, 4, 5]).unwrap());
+    let body: String = paragraphs(&x, "word/document.xml").iter().map(|p| p.0.clone() + "\n").collect();
+    assert!(!body.contains("small book") && !body.contains("Page ") && (1..=6).all(|i| body.contains(&format!("Only on page {i}"))), "{body}");
+    assert_eq!(x.matches("A small book").count(), 1);
+    assert!(foot(&x).contains("PAGE") && x.contains("<w:pgNumType w:start=\"1\"/>"));
+    // Two pages before the first chapter have numbers of their own kind.
+    let v: Vec<String> = (0..8).map(|i| page("A small book", &if i < 2 { ["i", "ii"][i].into() } else { (i - 1).to_string() }, i)).collect();
+    let x = inside_zip(&to_word(&pages_of(&v), &(0..8).collect::<Vec<_>>()).unwrap());
+    let p = paragraphs(&x, "word/document.xml");
+    assert!(p.iter().any(|p| p.0 == "ii") && !p.iter().any(|p| p.0.trim() == "3"));
+    let doc = x.split("\n[").find(|p| p.starts_with("word/document.xml")).unwrap();
+    let parts: Vec<&str> = doc.split("<w:sectPr>").skip(1).collect();
+    assert_eq!(parts.len(), 2);
+    assert!(parts[0].contains("headerReference") && !parts[0].contains("footerReference") && !parts[0].contains("pgNumType"));
+    assert!(parts[1].contains("footerReference") && parts[1].contains("<w:pgNumType w:start=\"1\"/>"), "{}", parts[1]);
+    assert!(!x.contains(['\u{1}', '\u{2}']));
+}
+
+#[test]
+fn word_copes_with_odd_text() {
+    // One sign for two letters right after a number.
+    let mut d = edit::load(&sample(&["x"])).unwrap();
+    let id = d.add_object(Stream::new(dictionary! {}, b"BT /F1 11 Tf 72 700 Td (1.  \\256nd the book) Tj 0 -14 Td (2.  \\257y home) Tj 0 -14 Td (10) Tj 0 -14 Td (\\256) Tj ET".to_vec()));
+    let page = d.get_pages()[&1];
+    d.get_object_mut(page).unwrap().as_dict_mut().unwrap().set("Contents", id);
+    let b = Arc::new(edit::save(&mut d).unwrap());
+    let all: String = paragraphs(&inside_zip(&to_word(&b, &[0]).unwrap()), "word/document.xml").into_iter().map(|p| p.0 + "\n").collect();
+    assert!(all.contains("find the book") && all.contains("fly home"), "{all}");
+    // White letters on a dark box stay, and text outside the page goes.
+    let c = "0.1 0.2 0.5 rg 60 690 300 24 re f 1 g BT /F1 12 Tf 72 698 Td (White on blue) Tj ET 0 g BT /F1 12 Tf 72 660 Td (Below) Tj ET BT /F1 12 Tf 72 -60 Td (Never seen) Tj ET";
+    let x = inside_zip(&to_word(&page_of(c), &[0]).unwrap());
+    assert!(x.contains("White on blue") && x.contains("Below") && !x.contains("Never seen"));
 }
 
 fn retype(b: &Arc<Vec<u8>>, page: usize, from: &str, to: &str) -> Result<(Arc<Vec<u8>>, usize), String> {
@@ -1969,7 +2104,9 @@ fn numbering_in_the_window() {
     r.press("Page numbers");
     r.press("Add");
     r.settle();
-    assert!(text(r.app.bytes.as_ref().unwrap(), 1).contains("Page 2 of 2"), "{}", r.app.msg);
+    // Only the number, unless the other button is pressed.
+    let t = text(r.app.bytes.as_ref().unwrap(), 1);
+    assert!(t.lines().any(|l| l.trim() == "2") && !t.contains("Page"), "{t} {}", r.app.msg);
     r.press("Watermark");
     r.press("Add");
     r.settle();
@@ -1983,7 +2120,46 @@ fn numbering_in_the_window() {
     r.press("Remove from these pages");
     r.settle();
     let t = text(r.app.bytes.as_ref().unwrap(), 0);
-    assert!(!t.contains("CONFIDENTIAL") && t.contains("Page 1 of 2") && r.app.dialog.is_none(), "{t}");
+    assert!(!t.contains("CONFIDENTIAL") && t.lines().any(|l| l.trim() == "1") && r.app.dialog.is_none(), "{t}");
+    std::fs::remove_file(f).unwrap();
+}
+
+#[test]
+fn arrow_keys_move_the_pages() {
+    use egui::{Key, Modifiers};
+    let f = file("arrows", &["First page", "Second page", "Third page"]);
+    let mut r = Robot::new(f.clone());
+    let rest = |r: &mut Robot| for _ in 0..30 { r.frame(vec![]); };
+    rest(&mut r);
+    let start = r.app.top;
+    for _ in 0..3 { r.key(Key::ArrowDown, Modifiers::NONE); }
+    rest(&mut r);
+    let moved = (r.app.top - start) * r.app.zoom;
+    assert!((moved - 210.0).abs() < 3.0, "{moved}");
+    for _ in 0..5 { r.key(Key::ArrowUp, Modifiers::NONE); }
+    rest(&mut r);
+    assert!((r.app.top - start).abs() < 1.0 && r.app.cur == 0);
+    // Left and right turn pages, as long as the page is not wider than the window.
+    r.key(Key::ArrowRight, Modifiers::NONE);
+    rest(&mut r);
+    assert_eq!(r.app.cur, 1);
+    r.key(Key::ArrowLeft, Modifiers::NONE);
+    rest(&mut r);
+    assert_eq!(r.app.cur, 0);
+    r.app.set_zoom(4.0);
+    rest(&mut r);
+    for _ in 0..2 { r.key(Key::ArrowRight, Modifiers::NONE); }
+    rest(&mut r);
+    assert_eq!(r.app.cur, 0);
+    // While typing, the arrow keys belong to the text.
+    r.app.fit_to(false);
+    rest(&mut r);
+    r.key(Key::F, Modifiers::COMMAND);
+    rest(&mut r);
+    let start = r.app.top;
+    r.key(Key::ArrowDown, Modifiers::NONE);
+    rest(&mut r);
+    assert!((r.app.top - start).abs() < 0.1, "{} {start}", r.app.top);
     std::fs::remove_file(f).unwrap();
 }
 
@@ -2336,6 +2512,13 @@ fn look_at_the_window() {
     r.key(egui::Key::Tab, egui::Modifiers::COMMAND);
     r.settle();
     r.ctx.set_theme(egui::Theme::Light);
+    r.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+    r.picture("read");
+    r.icon("Night mode");
+    r.settle();
+    r.picture("read-night");
+    r.icon("Night mode");
+    r.settle();
     r.app.show_panel(Panel::Sign);
     r.app.ask_certify();
     if let Some(Dialog::Certify(c)) = &mut r.app.dialog {
@@ -2443,4 +2626,32 @@ fn small_spaces_are_seen() {
     };
     assert_eq!(text(&page(390), 0).trim(), "this section");
     assert_eq!(text(&page(600), 0).trim(), "this section");
+}
+
+/// Turn real files, given in FOLIO_FILES and separated by semicolons, into Word files and those into PDFs, to look at.
+/// They go to the folder FOLIO_SAMPLE. FOLIO_PAGES sets how many pages, and FOLIO_NO_WORD leaves out the PDFs.
+#[test]
+#[ignore]
+fn docx_of_given_files() {
+    let out = PathBuf::from(std::env::var("FOLIO_SAMPLE").unwrap());
+    for f in std::env::var("FOLIO_FILES").unwrap().split(';') {
+        let b = Arc::new(std::fs::read(f).unwrap());
+        let n = edit::load(&b).unwrap().get_pages().len().min(std::env::var("FOLIO_PAGES").map_or(5, |n| n.parse().unwrap()));
+        let t = std::time::Instant::now();
+        let w = match to_word(&b, &(0..n).collect::<Vec<_>>()) {
+            Ok(w) => w,
+            Err(e) => {
+                println!("{f}: {e}");
+                continue;
+            }
+        };
+        let p = out.join(format!("{}.docx", std::path::Path::new(f).file_stem().unwrap().to_string_lossy()));
+        std::fs::write(&p, &w).unwrap();
+        println!("{f}: {n} pages, {:?}", t.elapsed());
+        if std::env::var_os("FOLIO_NO_WORD").is_some() { continue; }
+        match crate::convert::from_word(&p) {
+            Ok(b) => std::fs::write(p.with_extension("pdf"), b).unwrap(),
+            Err(e) => println!("  Word: {e}"),
+        }
+    }
 }

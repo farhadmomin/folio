@@ -7,7 +7,7 @@ use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::*;
 use hayro::kurbo::{Affine, BezPath, PathEl, PathSeg, Point, Rect, Shape, Vec2};
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
@@ -17,6 +17,36 @@ use std::sync::{Arc, Condvar, Mutex};
 pub struct Ch {
     pub s: String,
     pub r: [f32; 4],
+    /// Its place in `Found::looks`, where they are asked for.
+    pub look: usize,
+}
+
+/// How letters look.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    /// The number of the font, if known.
+    pub face: Option<usize>,
+    pub size: f32,
+    pub color: [u8; 3],
+    /// Drawn with an outline to make it bolder, or slanted by the page itself.
+    pub heavy: bool,
+    pub slant: bool,
+    /// Quarter turns to the right.
+    pub turn: u8,
+}
+
+/// What the commands of the page say about its letters, found by place and code.
+#[derive(Default)]
+pub struct Told {
+    pub faces: HashMap<Spot, usize>,
+    /// What some letters stand for, if the page says so. Only the first of a group has text.
+    pub means: HashMap<Spot, String>,
+}
+
+pub type Spot = (i32, i32, u32);
+
+pub fn spot(at: Point, code: u32) -> Spot {
+    ((at.x * 20.0).round() as i32, (at.y * 20.0).round() as i32, code)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -106,6 +136,8 @@ pub struct Shape4 {
     pub boxy: bool,
     /// A filled area, not just a line.
     pub solid: bool,
+    pub filled: bool,
+    pub color: [u8; 3],
 }
 
 /// What a page holds, in page points with the origin top left.
@@ -113,20 +145,22 @@ pub struct Found {
     pub text: Vec<Ch>,
     /// Straight lines, level or upright.
     pub rules: Vec<[f32; 4]>,
+    pub inks: Vec<[u8; 3]>,
     pub pictures: Vec<[f32; 4]>,
     pub shapes: Vec<Shape4>,
+    pub looks: Vec<Look>,
 }
 
 pub fn text_of<'a>(p: &'a Page<'a>) -> Vec<Ch> {
-    read(p, false).text
+    read(p, None).text
 }
 
 /// Text, lines and pictures.
-pub fn scan<'a>(p: &'a Page<'a>) -> Found {
-    read(p, true)
+pub fn scan<'a>(p: &'a Page<'a>, told: &Told) -> Found {
+    read(p, Some(told))
 }
 
-fn read<'a>(p: &'a Page<'a>, all: bool) -> Found {
+fn read<'a>(p: &'a Page<'a>, all: Option<&Told>) -> Found {
     let cache = InterpreterCache::new();
     let (w, h) = p.render_dimensions();
     let mut ctx = Context::new(
@@ -137,11 +171,10 @@ fn read<'a>(p: &'a Page<'a>, all: bool) -> Found {
         InterpreterSettings::default(),
     );
     let page = Rect::new(0.0, 0.0, w as f64, h as f64);
-    let mut t = TextDevice { glyphs: vec![], all, clips: vec![page], rules: vec![], pictures: vec![], shapes: vec![] };
+    let mut t = TextDevice { glyphs: vec![], all, clips: vec![page], rules: vec![], inks: vec![], pictures: vec![], shapes: vec![], dark: vec![], looks: vec![] };
     interpret_page(p, &mut ctx, &mut t);
-    let (rules, pictures) = (std::mem::take(&mut t.rules), std::mem::take(&mut t.pictures));
-    let shapes = std::mem::take(&mut t.shapes);
-    Found { text: t.finish(), rules, pictures, shapes }
+    let text = finish(tidy(t.glyphs));
+    Found { text, rules: t.rules, inks: t.inks, pictures: t.pictures, shapes: t.shapes, looks: t.looks }
 }
 
 /// One letter as the page draws it.
@@ -159,6 +192,16 @@ pub struct Glyph {
 }
 
 struct GlyphDevice(Vec<Glyph>);
+
+impl TextDevice<'_> {
+    /// The number of a look, new or known.
+    fn look(&mut self, l: Look) -> usize {
+        self.looks.iter().rposition(|o| *o == l).unwrap_or_else(|| {
+            self.looks.push(l);
+            self.looks.len() - 1
+        })
+    }
+}
 
 impl<'a> Device<'a> for GlyphDevice {
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
@@ -282,17 +325,22 @@ struct Placed {
     up: Vec2,
     /// The width of the letter in its font, in ems.
     wide: Option<f64>,
+    look: usize,
 }
 
 /// Collects the position of each glyph instead of drawing it, and of lines and pictures on request.
-struct TextDevice {
+struct TextDevice<'t> {
     glyphs: Vec<Placed>,
-    all: bool,
+    all: Option<&'t Told>,
     /// What each open clip leaves visible. The first entry is the page.
     clips: Vec<Rect>,
     rules: Vec<[f32; 4]>,
+    inks: Vec<[u8; 3]>,
     pictures: Vec<[f32; 4]>,
     shapes: Vec<Shape4>,
+    /// Colored boxes, on which white shapes can be seen.
+    dark: Vec<Rect>,
+    looks: Vec<Look>,
 }
 
 /// The part of `r` inside `clip`. Lines have no thickness, so an empty area is fine.
@@ -321,45 +369,161 @@ pub fn width(s: &str) -> f64 {
     s.chars().map(one).sum()
 }
 
-impl TextDevice {
-    fn finish(self) -> Vec<Ch> {
-        let mut out: Vec<Ch> = Vec::with_capacity(self.glyphs.len());
-        for (i, g) in self.glyphs.iter().enumerate() {
-            let fs = g.up.hypot();
-            // Without that width, common letter shapes tell enough.
-            let (part, least) = g.wide.map_or((width(&g.s), 0.2), |w| (w, 0.16));
-            let est = part * g.em;
-            let next = self.glyphs.get(i + 1);
-            // Distance to the next glyph if it continues this line, whatever the page rotation.
-            let gap = next.map(|n| n.at - g.at).and_then(|d| {
-                let ahead = d.dot(g.along);
-                (ahead > 0.0 && d.cross(g.along).abs() < fs * 0.3).then_some(ahead)
-            });
-            let spaced = gap.is_none_or(|d| d > est + g.em * least);
-            let w = if spaced { est } else { gap.unwrap_or(est) };
-            let area = |from: f64, to: f64| {
-                let (a, b) = (g.at + g.up * 0.8 + g.along * from, g.at - g.up * 0.22 + g.along * to);
-                [a.x.min(b.x) as f32, a.y.min(b.y) as f32, a.x.max(b.x) as f32, a.y.max(b.y) as f32]
-            };
-            out.push(Ch { s: g.s.clone(), r: area(0.0, w) });
-            // PDFs often leave out the space or line break itself.
-            let new_line = next.is_some() && gap.is_none();
-            if new_line || (spaced && !g.s.ends_with(' ') && next.is_some_and(|n| n.s != " ")) {
-                let c = if new_line { "\n" } else { " " };
-                out.push(Ch { s: c.into(), r: area(w, w) });
+/// The mark that a letter gets from an accent drawn on its own.
+fn accent(s: &str) -> Option<char> {
+    let mut c = s.chars();
+    let mark = match c.next()? {
+        '`' | '\u{2CB}' => '\u{300}',
+        '´' | '\u{2CA}' => '\u{301}',
+        '^' | '\u{2C6}' => '\u{302}',
+        '~' | '\u{2DC}' => '\u{303}',
+        '¯' | '\u{2C9}' => '\u{304}',
+        '\u{2D8}' => '\u{306}',
+        '\u{2D9}' => '\u{307}',
+        '¨' => '\u{308}',
+        '\u{2DA}' => '\u{30A}',
+        '\u{2DD}' => '\u{30B}',
+        '\u{2C7}' => '\u{30C}',
+        '¸' => '\u{327}',
+        '\u{2DB}' => '\u{328}',
+        _ => return None,
+    };
+    c.next().is_none().then_some(mark)
+}
+
+/// Put accents on their letters.
+fn tidy(all: Vec<Placed>) -> Vec<Placed> {
+    let mut out: Vec<Placed> = Vec::with_capacity(all.len());
+    let est = |g: &Placed| g.wide.unwrap_or_else(|| width(&g.s)) * g.em;
+    let middle = |g: &Placed| g.at + g.along * (est(g) / 2.0);
+    // Whether both stand on the same spot of a line.
+    let over = |a: &Placed, b: &Placed| {
+        let d = middle(a) - middle(b);
+        d.dot(b.along).abs() < b.em.min(a.em) * 0.22 && d.cross(b.along).abs() < b.up.hypot() * 0.5
+    };
+    let both = |mark: char, s: &str| {
+        let mut c = s.chars();
+        let base = match (c.next()?, c.next()) {
+            ('ı', None) => 'i',
+            ('ȷ', None) => 'j',
+            (b, None) => b,
+            _ => return None,
+        };
+        unicode_normalization::char::compose(base, mark)
+    };
+    for mut g in all {
+        if let Some(p) = out.last_mut() {
+            if g.s.is_empty() {
+                // The rest of a group of letters whose text came with the first one.
+                let d = (g.at - p.at).dot(p.along) + est(&g);
+                if d > 0.0 && d < p.em * 6.0 {
+                    p.wide = Some(d.max(est(p)) / p.em);
+                }
+                continue;
+            }
+            if over(p, &g) {
+                if let Some(c) = accent(&p.s).and_then(|m| both(m, &g.s)) {
+                    g.s = c.to_string();
+                    *p = g;
+                    continue;
+                }
+                if let Some(c) = accent(&g.s).and_then(|m| both(m, &p.s)) {
+                    p.s = c.to_string();
+                    continue;
+                }
+            }
+            // Marks that belong to the letter before.
+            if let Some(m) = g.s.chars().next().filter(|c| ('\u{300}'..'\u{370}').contains(c) && g.s.chars().count() == 1) {
+                p.s = both(m, &p.s).map_or_else(|| format!("{}{m}", p.s), |c| c.to_string());
+                continue;
             }
         }
-        out
+        if !g.s.is_empty() {
+            out.push(g);
+        }
+    }
+    out
+}
+
+fn finish(glyphs: Vec<Placed>) -> Vec<Ch> {
+    let mut out: Vec<Ch> = Vec::with_capacity(glyphs.len());
+    for (i, g) in glyphs.iter().enumerate() {
+        let fs = g.up.hypot();
+        // Without that width, common letter shapes tell enough.
+        let (part, least) = g.wide.map_or((width(&g.s), 0.2), |w| (w, 0.16));
+        let est = part * g.em;
+        let next = glyphs.get(i + 1);
+        // Distance to the next glyph if it continues this line, whatever the page rotation.
+        let gap = next.map(|n| n.at - g.at).and_then(|d| {
+            let (ahead, n) = (d.dot(g.along), next.map_or(fs, |n| n.up.hypot()));
+            // Raised and lowered letters right behind others stay in the line.
+            let shift = match ahead < fs.max(n) * 1.2 {
+                true if n.min(fs) < n.max(fs) * 0.85 => fs.max(n) * 0.55,
+                true => fs * 0.45,
+                false => fs * 0.3,
+            };
+            (ahead > 0.0 && d.cross(g.along).abs() < shift).then_some(ahead)
+        });
+        let spaced = gap.is_none_or(|d| d > est + g.em * least);
+        let w = if spaced { est } else { gap.unwrap_or(est) };
+        let area = |from: f64, to: f64| {
+            let (a, b) = (g.at + g.up * 0.8 + g.along * from, g.at - g.up * 0.22 + g.along * to);
+            [a.x.min(b.x) as f32, a.y.min(b.y) as f32, a.x.max(b.x) as f32, a.y.max(b.y) as f32]
+        };
+        out.push(Ch { s: g.s.clone(), r: area(0.0, w), look: g.look });
+        // PDFs often leave out the space or line break itself.
+        let new_line = next.is_some() && gap.is_none();
+        if new_line || (spaced && !g.s.ends_with(' ') && next.is_some_and(|n| n.s != " ")) {
+            let c = if new_line { "\n" } else { " " };
+            out.push(Ch { s: c.into(), r: area(w, w), look: g.look });
+        }
+    }
+    out
+}
+
+fn rgb(p: &Paint) -> [u8; 3] {
+    match p {
+        Paint::Color(c) => {
+            let c = c.to_rgba().to_rgba8();
+            [c[0], c[1], c[2]]
+        }
+        _ => [0; 3],
     }
 }
 
-impl<'a> Device<'a> for TextDevice {
-    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
+impl<'a> Device<'a> for TextDevice<'_> {
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
+        let first = run.glyphs().first().map(|g| props.transform * g.transform() * Point::ZERO);
+        // Filled and outlined text is reported twice.
+        if matches!(mode, DrawMode::Stroke(_))
+            && let Some(i) = self.glyphs.iter().rev().take(run.glyphs().len()).position(|g| Some(g.at) == first)
+        {
+            let from = self.glyphs.len() - 1 - i;
+            for k in from..self.glyphs.len() {
+                if let Some(l) = self.looks.get(self.glyphs[k].look).cloned() {
+                    self.glyphs[k].look = self.look(Look { heavy: true, ..l });
+                }
+            }
+            return;
+        }
+        let color = if matches!(mode, DrawMode::Invisible) { [0; 3] } else { rgb(&props.paint) };
         for g in run.glyphs() {
-            let Some(u) = g.as_unicode() else { continue };
-            let s = match u {
-                hayro_cmap::BfString::Char(c) => c.to_string(),
-                hayro_cmap::BfString::String(s) => s,
+            let told = self.all.and_then(|t| t.means.get(&spot(props.transform * g.transform() * Point::ZERO, g.char_code())));
+            let s = match (told, g.as_unicode()) {
+                (Some(s), _) => s.clone(),
+                (_, Some(hayro_cmap::BfString::Char(c))) => c.to_string(),
+                (_, Some(hayro_cmap::BfString::String(s))) => s,
+                _ => continue,
+            };
+            // Joined letters count as the letters they are, so they can be found and copied.
+            let s = match s.as_str() {
+                "\u{fb00}" => "ff".into(),
+                "\u{fb01}" => "fi".into(),
+                "\u{fb02}" => "fl".into(),
+                "\u{fb03}" => "ffi".into(),
+                "\u{fb04}" => "ffl".into(),
+                "\u{fb05}" | "\u{fb06}" => "st".into(),
+                _ => s,
             };
             let wide = if let hayro::hayro_interpret::font::Glyph::Outline(o) = &**g { o.advance_width() } else { None };
             let wide = wide.map(|w| w as f64 / 1000.0).filter(|w| (0.05..3.0).contains(w));
@@ -368,23 +532,39 @@ impl<'a> Device<'a> for TextDevice {
             let (along, up) = (m * Point::new(1000.0, 0.0) - at, m * Point::new(0.0, 1000.0) - at);
             let size = up.hypot();
             if along.hypot() > 0.0 && size > 0.0 {
+                let slant = up.normalize().dot(along.normalize()).abs() > 0.12;
                 let up = up * (size.clamp(1.0, 500.0) / size);
-                self.glyphs.push(Placed { s, at, em: along.hypot().clamp(0.5, 1000.0), along: along.normalize(), up, wide });
+                let mut look = 0;
+                if let Some(told) = self.all {
+                    let turn = match (along.x.abs() >= along.y.abs(), along.x + along.y > 0.0) {
+                        (true, true) => 0,
+                        (false, true) => 1,
+                        (true, false) => 2,
+                        (false, false) => 3,
+                    };
+                    let size = (up.hypot() * 20.0).round() as f32 / 20.0;
+                    look = self.look(Look { face: told.faces.get(&spot(at, g.char_code())).copied(), size, color, heavy: false, slant, turn });
+                }
+                self.glyphs.push(Placed { s, at, em: along.hypot().clamp(0.5, 1000.0), along: along.normalize(), up, wide, look });
             }
         }
     }
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
-        if !self.all {
+        if self.all.is_none() {
             return;
         }
-        // White shapes on white paper cannot be seen.
+        let color = rgb(&props.paint);
+        let path = props.transform * path.clone();
+        // White shapes can only be seen on something darker.
+        let mut pale = false;
         if let Paint::Color(c) = &props.paint {
             let c = c.to_rgba().to_rgba8();
-            if c[3] < 8 || c[..3].iter().all(|v| *v > 250) {
+            pale = c[..3].iter().all(|v| *v > 250);
+            let b = path.bounding_box();
+            if c[3] < 8 || pale && !self.dark.iter().any(|d| d.inflate(1.0, 1.0).contains_rect(b)) {
                 return;
             }
         }
-        let path = props.transform * path.clone();
         let clip = self.clips[self.clips.len() - 1];
         let e = path.elements();
         let starts: Vec<usize> = (0..e.len()).filter(|&i| matches!(e[i], PathEl::MoveTo(_))).collect();
@@ -405,7 +585,10 @@ impl<'a> Device<'a> for TextDevice {
             let mut closed = p.clone();
             closed.close_path();
             let boxy = closed.area().abs() > b.area() * 0.88;
-            self.shapes.extend(visible(b, &clip).map(|r| Shape4 { r, bends, boxy, solid }));
+            if solid && boxy && !pale && b.area() > 400.0 && self.dark.len() < 200 {
+                self.dark.push(b);
+            }
+            self.shapes.extend(visible(b, &clip).map(|r| Shape4 { r, bends, boxy, solid, filled: !matches!(mode, DrawMode::Stroke(_)), color }));
         }
         let mut found = vec![];
         match mode {
@@ -426,6 +609,7 @@ impl<'a> Device<'a> for TextDevice {
         }
         let line = |r: &Rect| r.width().min(r.height()) < 3.0 && r.width().max(r.height()) > 5.0;
         self.rules.extend(found.into_iter().filter(line).filter_map(|r| visible(r, &clip)));
+        self.inks.resize(self.rules.len(), color);
     }
     fn push_clip_path(&mut self, c: &ClipPath) {
         let (r, l) = (c.path.bounding_box(), self.clips[self.clips.len() - 1]);
@@ -434,7 +618,7 @@ impl<'a> Device<'a> for TextDevice {
     }
     fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
     fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
-        if self.all {
+        if self.all.is_some() {
             let r = Rect::new(0.0, 0.0, image.width() as f64, image.height() as f64);
             self.pictures.extend(visible(props.transform.transform_rect_bbox(r), &self.clips[self.clips.len() - 1]));
         }

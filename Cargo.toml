@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 license = "MIT"
 description = "Folio: a small, fast PDF viewer and editor"
@@ -11,6 +11,8 @@ eframe = { version = "0.38.1", default-features = false, features = ["accesskit"
 wgpu = { version = "30.0", default-features = false, features = ["std", "dx12", "wgsl"] }
 hayro = "0.10"
 hayro-cmap = "0.1.2"
+unicode-normalization = "0.1.26"
+flate2 = "1.1.11"
 lopdf = { version = "0.48", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp", "gif"] }
 crc32fast = "1.5"

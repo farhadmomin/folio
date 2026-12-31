@@ -44,6 +44,8 @@ pub struct Show {
     pub lead: String,
     pub items: Vec<Item>,
     font: Option<Object>,
+    /// What this and the next commands with the same number stand for, if the page says so.
+    means: Option<(usize, String)>,
     /// The next command continues where this one ends.
     pub linked: bool,
     /// The letters it draws, and how many bytes each takes.
@@ -181,11 +183,11 @@ impl Font {
     fn spare(&self) -> &'static str {
         let n = self.name.to_lowercase();
         let has = |l: &[&str]| l.iter().any(|w| n.contains(w));
-        let bold = has(&["bold", "black", "heavy", "semibold", "demi", "cmbx"]);
-        let slant = has(&["italic", "oblique", "cmti", "-it"]);
-        let kind = if has(&["courier", "mono", "consol", "cmtt", "code"]) {
+        let bold = has(&["bold", "black", "heavy", "semibold", "demi", "cmbx", "sfbx"]);
+        let slant = has(&["italic", "oblique", "cmti", "sfti", "-it"]);
+        let kind = if has(&["courier", "mono", "consol", "cmtt", "lmtt", "sftt", "txtt", "typewriter", "code"]) {
             0
-        } else if !has(&["sans"]) && has(&["times", "roman", "serif", "georgia", "garamond", "cambria", "book", "minion", "palatino", "cmr", "cmbx", "cmti", "lmr", "nimbusrom", "century", "caslon"]) {
+        } else if !has(&["sans"]) && has(&["times", "roman", "serif", "georgia", "garamond", "cambria", "book", "minion", "palatino", "cmr", "cmbx", "cmti", "lmr", "sfrm", "sfbx", "sfti", "sfcc", "nimbusrom", "century", "caslon"]) {
             1
         } else {
             2
@@ -361,6 +363,17 @@ struct Reader<'a> {
     d: &'a Document,
     parts: Vec<Part>,
     shows: Vec<Show>,
+    /// How many texts were given in words.
+    told: usize,
+}
+
+/// Text as the document itself writes it, outside of pages.
+fn words(b: &[u8]) -> String {
+    match b {
+        [0xFE, 0xFF, b @ ..] => String::from_utf16_lossy(&b.chunks_exact(2).map(|p| (p[0] as u16) << 8 | p[1] as u16).collect::<Vec<_>>()),
+        [0xEF, 0xBB, 0xBF, b @ ..] => String::from_utf8_lossy(b).into_owned(),
+        b => b.iter().map(|c| *c as char).collect(),
+    }
 }
 
 impl Reader<'_> {
@@ -372,6 +385,7 @@ impl Reader<'_> {
         let mut args: Vec<(Tok, Range<usize>)> = vec![];
         let mut saved = vec![];
         let mut last: Option<usize> = None;
+        let mut marked: Vec<Option<(usize, String)>> = vec![];
         while let Some((t, r)) = w.next() {
             let Tok::Op(op) = t else {
                 args.push((t, r));
@@ -390,6 +404,14 @@ impl Reader<'_> {
                     }
                 }
                 b"BI" => w.skip_picture(),
+                b"BMC" => marked.push(None),
+                b"BDC" => {
+                    let at = args.iter().position(|a| matches!(&a.0, Tok::Name(n) if n == b"ActualText"));
+                    let s = at.and_then(|i| if let Some((Tok::Text(s), _)) = args.get(i + 1) { Some(words(s)) } else { None });
+                    self.told += s.is_some() as usize;
+                    marked.push(s.map(|s| (self.told, s)));
+                }
+                b"EMC" => drop(marked.pop()),
                 b"Tf" => font = name(1).and_then(|n| fonts.get(&n).ok().cloned()),
                 b"Td" | b"TD" | b"Tm" | b"T*" | b"BT" | b"ET" => last = None,
                 b"Do" => {
@@ -428,7 +450,7 @@ impl Reader<'_> {
                         self.shows[l].linked = true;
                     }
                     last = Some(self.shows.len());
-                    self.shows.push(Show { stream: me, range: start..r.end, lead, items, font: font.clone(), linked: false, letters: 0..0, bytes: 1 });
+                    self.shows.push(Show { stream: me, range: start..r.end, lead, items, font: font.clone(), means: marked.iter().flatten().next().filter(|m| m.1.chars().count() <= 12).cloned(), linked: false, letters: 0..0, bytes: 1 });
                 }
                 _ => {}
             }
@@ -443,7 +465,10 @@ impl Reader<'_> {
 /// Take a page apart. `d` and `bytes` are the same document.
 pub fn sheet(d: &Document, bytes: &Arc<Vec<u8>>, page: usize) -> Res<Sheet> {
     let glyphs = engine::open(bytes)?.pages().get(page).map(engine::glyphs).ok_or("Page not found")?;
-    let id = edit::page(d, page)?;
+    parts_of(d, glyphs, edit::page(d, page)?)
+}
+
+fn parts_of(d: &Document, glyphs: Vec<Glyph>, id: ObjectId) -> Res<Sheet> {
     let mut data = vec![];
     for c in d.get_page_contents(id) {
         if let Ok(Object::Stream(s)) = d.get_object(c) {
@@ -452,7 +477,7 @@ pub fn sheet(d: &Document, bytes: &Arc<Vec<u8>>, page: usize) -> Res<Sheet> {
         }
     }
     let res = edit::inherited(d, id, b"Resources").map(|o| direct(d, &o).as_dict().cloned().unwrap_or_default()).unwrap_or_default();
-    let mut rd = Reader { d, parts: vec![], shows: vec![] };
+    let mut rd = Reader { d, parts: vec![], shows: vec![], told: 0 };
     rd.read(data, res, None, None, 0);
     let Reader { parts, mut shows, .. } = rd;
     let mut fonts: HashMap<Vec<u8>, Font> = HashMap::new();
@@ -475,6 +500,67 @@ pub fn sheet(d: &Document, bytes: &Arc<Vec<u8>>, page: usize) -> Res<Sheet> {
         }
     }
     Ok(Sheet { glyphs, shows, parts, owner, fonts })
+}
+
+/// A font, as far as other programs need to know it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Face {
+    /// Without the letters that mark a font with only some characters.
+    pub name: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub serif: bool,
+    pub mono: bool,
+    /// Small capitals in place of small letters.
+    pub caps: bool,
+}
+
+fn face(d: &Document, o: &Object) -> Face {
+    let empty = Dictionary::new();
+    let f = direct(d, o).as_dict().unwrap_or(&empty);
+    let kid = get(d, f, b"DescendantFonts").and_then(|a| a.as_array().ok()).and_then(|a| a.first()).and_then(|k| direct(d, k).as_dict().ok());
+    let desc = sub(d, kid.unwrap_or(f), b"FontDescriptor");
+    let flags = get(d, &desc, b"Flags").and_then(num).unwrap_or(0.0) as u32;
+    let known = font(d, o);
+    let name = known.name.split_once('+').filter(|p| p.0.len() == 6).map_or(&known.name[..], |p| p.1).to_string();
+    // The stand-in has the right style, and tells from the name.
+    let like = known.spare();
+    let heavy = get(d, &desc, b"FontWeight").and_then(num).is_some_and(|w| w >= 600.0);
+    Face {
+        bold: like.contains("Bold") || heavy || flags & (1 << 18) != 0,
+        italic: like.contains("Italic") || like.contains("Oblique") || flags & 64 != 0,
+        serif: like.starts_with("Times") || (flags & 2 != 0 && !name.to_lowercase().contains("sans")),
+        mono: like.starts_with("Courier") || flags & 1 != 0,
+        caps: ["csc", "caps", "smcp", "-sc", "scosf"].iter().any(|w| name.to_lowercase().contains(w)),
+        name,
+    }
+}
+
+/// The fonts of a page, and which letter uses which. `faces` holds those of all pages.
+pub fn told(d: &Document, page: &hayro::hayro_interpret::hayro_syntax::page::Page, id: ObjectId, faces: &mut Vec<Face>) -> engine::Told {
+    let mut out = engine::Told::default();
+    let Ok(s) = parts_of(d, engine::glyphs(page), id) else { return out };
+    let mut known: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut last = 0;
+    for x in &s.shows {
+        let Some(o) = &x.font else { continue };
+        let n = *known.entry(key(o)).or_insert_with(|| {
+            let f = face(d, o);
+            faces.iter().position(|k| *k == f).unwrap_or_else(|| {
+                faces.push(f);
+                faces.len() - 1
+            })
+        });
+        for g in &s.glyphs[x.letters.clone()] {
+            let spot = engine::spot(g.at, g.code);
+            out.faces.insert(spot, n);
+            if let Some((k, t)) = &x.means {
+                out.means.insert(spot, if *k == last { String::new() } else { t.clone() });
+                last = *k;
+            }
+        }
+    }
+    out
 }
 
 fn code(b: &[u8]) -> u32 {

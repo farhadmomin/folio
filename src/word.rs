@@ -1,13 +1,16 @@
-//! PDF pages to Word: paragraphs, pictures, drawings, and tables, with or without lines.
-use crate::convert::{encode_jpeg, paragraphs, xml, zip};
-use crate::engine::{self, Ch, Shape4};
+//! PDF pages to Word: what is on a page, with pictures, drawings, and tables with or without lines.
+use crate::convert::encode_jpeg;
+use crate::engine::{self, Ch, Shape4, Told};
+use crate::fonts::Widths;
+use crate::layout::{Align, Around, Columns, Item, Para, Seg, arrange, flow, segs, size};
+use crate::retype::Face;
 use hayro::RenderCache;
 use hayro::hayro_interpret::hayro_syntax::page::Page;
 use image::{ImageFormat, RgbImage};
-use std::fmt::Write;
+use std::collections::HashMap;
 use std::io::Cursor;
 
-type Box4 = [f32; 4];
+pub type Box4 = [f32; 4];
 
 pub struct Picture {
     pub r: Box4,
@@ -18,46 +21,99 @@ pub struct Picture {
 pub struct Cell {
     /// Row, column, and how many of each it covers.
     pub at: [usize; 4],
+    pub r: Box4,
     pub blocks: Vec<Block>,
+    pub fill: Option<[u8; 3]>,
 }
 
 pub struct Table {
     pub r: Box4,
     pub columns: Vec<f32>,
-    pub rows: usize,
-    /// Whether the page draws lines around the cells.
-    pub lines: bool,
+    pub rows: Vec<f32>,
+    /// The color of the lines around the cells, if the page draws any.
+    pub lines: Option<[u8; 3]>,
     pub cells: Vec<Cell>,
 }
 
 pub enum Block {
-    Text(String, f32, Box4),
+    Text(Para),
     Picture(Picture),
     Table(Table),
+    Columns(Columns),
+    Rule(Box4, [u8; 3]),
 }
 
 impl Block {
-    fn area(&self) -> Box4 {
+    pub fn area(&self) -> Box4 {
         match self {
-            Block::Text(_, _, r) => *r,
+            Block::Text(p) => p.r,
             Block::Picture(p) => p.r,
             Block::Table(t) => t.r,
+            Block::Columns(c) => c.r,
+            Block::Rule(r, _) => *r,
         }
     }
 }
 
-pub struct Sheet {
+/// How a piece of text looks in Word.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Style {
+    pub face: Option<usize>,
+    /// The type size in half points.
+    pub half: u32,
+    pub color: [u8; 3],
+    pub bold: bool,
+    pub italic: bool,
+    pub under: bool,
+    pub strike: bool,
+    /// Raised (1) or lowered (-1).
+    pub raise: i8,
+    pub link: Option<usize>,
+}
+
+/// What all pages of a document share.
+#[derive(Default)]
+pub struct Book {
+    pub faces: Vec<Face>,
+    pub styles: Vec<Style>,
+    pub links: Vec<String>,
+    pub widths: HashMap<Option<usize>, Widths>,
+}
+
+impl Book {
+    pub fn style(&mut self, s: Style) -> usize {
+        self.styles.iter().position(|o| *o == s).unwrap_or_else(|| {
+            self.styles.push(s);
+            self.styles.len() - 1
+        })
+    }
+}
+
+/// A page before its text is put in order.
+pub struct Raw {
     pub size: [f32; 2],
-    pub blocks: Vec<Block>,
+    pub segs: Vec<Seg>,
+    pub tables: Vec<Table>,
+    pub pictures: Vec<Picture>,
+    /// Pictures with a fixed place, and whether they are behind the text.
+    pub floats: Vec<(Picture, bool)>,
+    pub rules: Vec<(Box4, [u8; 3])>,
+    pub around: Around,
     /// The page is one big picture without text, as in a scan before OCR.
     pub scan: bool,
 }
 
-fn mid(r: &Box4) -> [f32; 2] {
+impl Raw {
+    pub fn empty(&self) -> bool {
+        self.segs.is_empty() && self.tables.is_empty() && self.pictures.is_empty() && self.floats.is_empty()
+    }
+}
+
+pub fn mid(r: &Box4) -> [f32; 2] {
     [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0]
 }
 
-fn inside(p: [f32; 2], r: &Box4) -> bool {
+pub fn inside(p: [f32; 2], r: &Box4) -> bool {
     p[0] >= r[0] && p[0] < r[2] && p[1] >= r[1] && p[1] < r[3]
 }
 
@@ -65,14 +121,45 @@ fn touch(a: &Box4, b: &Box4, gap: f32) -> bool {
     a[0] <= b[2] + gap && b[0] <= a[2] + gap && a[1] <= b[3] + gap && b[1] <= a[3] + gap
 }
 
-fn join(a: &Box4, b: &Box4) -> Box4 {
+pub fn join(a: &Box4, b: &Box4) -> Box4 {
     [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 
-/// Read one page.
-pub fn sheet<'a>(p: &'a Page<'a>, cache: &RenderCache<'a>) -> Sheet {
+fn light(c: [u8; 3]) -> bool {
+    c[0] as u32 * 3 + c[1] as u32 * 6 + c[2] as u32 > 2100
+}
+
+/// Turn a place back by quarter turns, so that sideways text stands upright.
+fn turned(r: Box4, turn: u8, [w, h]: [f32; 2]) -> Box4 {
+    match turn {
+        1 => [r[1], w - r[2], r[3], w - r[0]],
+        2 => [w - r[2], h - r[3], w - r[0], h - r[1]],
+        3 => [h - r[3], r[0], h - r[1], r[2]],
+        _ => r,
+    }
+}
+
+/// Read one page. `links` are the areas that open an address.
+pub fn read<'a>(p: &'a Page<'a>, cache: &RenderCache<'a>, told: &Told, links: &[(Box4, String)], book: &mut Book) -> Raw {
     let (w, h) = p.render_dimensions();
-    let found = engine::scan(p);
+    let mut found = engine::scan(p, told);
+    let count = |turn: u8| found.text.iter().filter(|c| !c.s.trim().is_empty() && found.looks[c.look].turn == turn).count();
+    let turn = (0..4).rev().max_by_key(|t| count(*t)).unwrap_or(0);
+    let whole = [w, h];
+    let page = if turn % 2 == 1 { [h, w] } else { whole };
+    if turn > 0 {
+        found.text.iter_mut().for_each(|c| c.r = turned(c.r, turn, whole));
+        found.shapes.iter_mut().for_each(|s| s.r = turned(s.r, turn, whole));
+        found.rules.iter_mut().chain(&mut found.pictures).for_each(|r| *r = turned(*r, turn, whole));
+    }
+    let [w, h] = page;
+    // Some programs draw lines as thin pictures.
+    let thin = |r: &Box4| r[3] - r[1] < 3.0 && r[2] - r[0] > 10.0;
+    found.rules.extend(found.pictures.iter().filter(|r| thin(r)));
+    found.inks.resize(found.rules.len(), [0; 3]);
+    // What lies beyond the edges of the page is not seen.
+    let seen = |c: &Ch| c.s == "\n" || inside(mid(&c.r), &[0.0, 0.0, w, h]);
+    found.text.retain(seen);
     let has_text = found.text.iter().filter(|c| !c.s.trim().is_empty()).count() > 15;
     let covers = |r: &Box4| (r[2] - r[0]) * (r[3] - r[1]) > w * h * 0.7;
     // Behind text, a page-sized picture is a scan or a background.
@@ -81,25 +168,153 @@ pub fn sheet<'a>(p: &'a Page<'a>, cache: &RenderCache<'a>) -> Sheet {
     if has_text {
         areas.retain(|r| !covers(r));
     }
-    let mut grids = tables(&found.text, &found.rules, &found.shapes);
+    let grids = tables(&found.text, &found.rules, &found.shapes);
     let labels = runs(&found.text);
     let drawn = drawings(&found.shapes, &labels, &grids, [w, h]);
     areas.extend(&drawn);
     let mut areas = merge(areas);
     areas.retain(|r| r[2] - r[0] >= 8.0 && r[3] - r[1] >= 8.0 && !(has_text && covers(r) && !drawn.iter().any(|d| touch(d, r, 0.0))));
-    let pictures = if areas.is_empty() { vec![] } else { cut(p, cache, &areas, w.max(h)) };
+    // Text in another direction than the rest stays as it looks.
+    let other = |l: &&Run| found.looks[found.text[l.from].look].turn != turn && l.n > 1;
+    let aside: Vec<Box4> = labels.iter().filter(other).map(|l| l.r).filter(|r| !areas.iter().any(|a| holds(a, r))).collect();
+    let near = areas.len();
+    areas.extend(&aside);
+    let pictures = if areas.is_empty() { vec![] } else { cut(p, cache, &areas, w.max(h), turn) };
     // Labels are part of the drawing now. Long texts stay in the document too.
     let mut hidden = vec![false; found.text.len()];
-    for p in pictures.iter().filter(|p| drawn.iter().any(|d| touch(d, &p.r, 0.0))) {
-        let within: Vec<&Run> = labels.iter().filter(|l| holds(&p.r, &l.r)).collect();
-        if within.iter().map(|l| l.n).sum::<usize>() <= 600 {
-            within.iter().for_each(|l| hidden[l.from..l.to].fill(true));
+    for (k, p) in &pictures {
+        if *k >= near || drawn.iter().any(|d| touch(d, &p.r, 0.0)) {
+            let within: Vec<&Run> = labels.iter().filter(|l| holds(&p.r, &l.r)).collect();
+            if within.iter().map(|l| l.n).sum::<usize>() <= 600 {
+                within.iter().for_each(|l| hidden[l.from..l.to].fill(true));
+            }
         }
     }
+
+    let filled = |s: &&Shape4| s.filled && s.solid && s.boxy && s.r[2] - s.r[0] > 10.0 && s.r[3] - s.r[1] > 6.0 && !(covers(&s.r) && light(s.color));
+    let mut fills: Vec<(Box4, [u8; 3])> = found.shapes.iter().filter(filled).map(|s| (s.r, s.color)).collect();
+    fills.retain(|f| !pictures.iter().any(|(_, p)| holds(&p.r, &f.0)));
+    let dot = |s: &Shape4| {
+        let (w, h) = (s.r[2] - s.r[0], s.r[3] - s.r[1]);
+        (w > 1.2 && w < 9.0 && (w - h).abs() < 1.0).then(|| (s.r, if s.boxy { '▪' } else if s.filled { '•' } else { '◦' }))
+    };
+    let dots = found.shapes.iter().filter_map(dot).collect();
+
+    // Lines under or through letters, other lines across the page, and links.
+    let mut under = vec![0u8; found.text.len()];
+    let mut rules: Vec<(Box4, [u8; 3])> = vec![];
+    for (r, ink) in found.rules.iter().zip(&found.inks) {
+        // The sides of a box are no lines of their own.
+        let side = |s: &Shape4| s.boxy && s.r[3] - s.r[1] > 6.0 && (s.r[0] - r[0]).abs() < 1.0 && (s.r[2] - r[2]).abs() < 1.0 && ((s.r[1] - r[1]).abs() < 1.0 || (s.r[3] - r[3]).abs() < 1.0);
+        if r[2] - r[0] < 4.0 || r[3] - r[1] > 3.0 || found.shapes.iter().any(side) || grids.iter().any(|g| inside(mid(r), &grown(&g.all(), 2.0))) || pictures.iter().any(|(_, p)| holds(&p.r, r)) {
+            continue;
+        }
+        let mut on: Vec<(usize, u8)> = vec![];
+        let mut reach = [f32::MAX, f32::MIN];
+        for (i, c) in found.text.iter().enumerate().filter(|(i, c)| !hidden[*i] && c.s != "\n") {
+            let m = mid(&c.r)[0];
+            let size = (c.r[3] - c.r[1]) / 1.02;
+            let down = (mid(r)[1] - (c.r[3] - size * 0.22)) / size;
+            let kind = if (-0.03..0.36).contains(&down) { 1 } else if (-0.42..-0.16).contains(&down) { 2 } else { continue };
+            if m > r[0] - 0.5 && m < r[2] + 0.5 {
+                on.push((i, kind));
+                reach = [reach[0].min(c.r[0]), reach[1].max(c.r[2])];
+            }
+        }
+        if on.iter().any(|(i, _)| !found.text[*i].s.trim().is_empty()) && reach[0] - r[0] < 9.0 && r[2] - reach[1] < 9.0 {
+            on.iter().for_each(|(i, k)| under[*i] |= k);
+        } else if !rules.iter().any(|(o, _)| (mid(o)[1] - mid(r)[1]).abs() < 1.6 && o[0] < r[2] && r[0] < o[2]) {
+            rules.push((*r, *ink));
+        }
+    }
+    // Long lines are often drawn in pieces.
+    rules.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+    let mut whole_rules: Vec<(Box4, [u8; 3])> = vec![];
+    for (r, c) in rules {
+        match whole_rules.iter_mut().find(|o| (mid(&o.0)[1] - mid(&r)[1]).abs() < 1.0 && r[0] - o.0[2] < 3.0) {
+            Some(o) => o.0 = join(&o.0, &r),
+            None => whole_rules.push((r, c)),
+        }
+    }
+    let mut rules = whole_rules;
+    rules.retain(|(r, _)| r[2] - r[0] > 24.0);
+    let links: Vec<(Box4, usize)> = links
+        .iter()
+        .map(|(r, u)| {
+            let n = book.links.iter().position(|l| l == u).unwrap_or_else(|| {
+                book.links.push(u.clone());
+                book.links.len() - 1
+            });
+            (turned(*r, turn, whole), n)
+        })
+        .collect();
+    for (i, c) in found.text.iter_mut().enumerate() {
+        let l = &found.looks[c.look];
+        let m = mid(&c.r);
+        // White letters need the dark box or picture behind them.
+        let seen = !light(l.color) || fills.iter().any(|f| inside(m, &f.0) && !light(f.1)) || pictures.iter().any(|(_, p)| inside(m, &p.r));
+        let face = l.face.map(|f| &book.faces[f]);
+        let s = Style {
+            face: l.face,
+            half: (l.size * 2.0).round().clamp(2.0, 3000.0) as u32,
+            color: if seen { l.color } else { [0; 3] },
+            bold: l.heavy || face.is_some_and(|f| f.bold),
+            italic: l.slant || face.is_some_and(|f| f.italic),
+            under: under[i] & 1 > 0,
+            strike: under[i] & 2 > 0,
+            raise: 0,
+            link: links.iter().find(|k| inside(m, &k.0)).map(|k| k.1),
+        };
+        if let Some(x) = c.s.chars().next().filter(|x| !x.is_whitespace() && !hidden[i]) {
+            let e = book.widths.entry(l.face).or_default().entry(x).or_default();
+            *e = (e.0 + ((c.r[2] - c.r[0]) / l.size) as f64, e.1 + 1);
+        }
+        c.look = book.style(s);
+    }
+
+    let around = Around { fills, dots };
     let text = pick(&found.text, |i| !hidden[i]);
     let more = aligned(&text, &grids);
-    grids.extend(more);
-    Sheet { size: [w, h], blocks: blocks(text, pictures, grids), scan }
+    let colors = |g: &Grid| g.lines.then(|| found.rules.iter().zip(&found.inks).find(|(r, _)| inside(mid(r), &grown(&g.all(), 2.0))).map_or([0; 3], |x| *x.1));
+    let grids: Vec<(Grid, Option<[u8; 3]>)> = grids.into_iter().chain(more).map(|g| { let c = colors(&g); (g, c) }).collect();
+    let (mut inline, mut floats) = (vec![], vec![]);
+    for (k, p) in pictures {
+        let behind = text.iter().any(|c| !c.s.trim().is_empty() && inside(mid(&c.r), &p.r)) && !grids.iter().any(|g| holds(&g.0.all(), &p.r));
+        if behind || k >= near { floats.push((p, behind)) } else { inline.push(p) }
+    }
+    let (tables, text) = fill(text, &mut inline, grids, &around, book);
+    Raw { size: page, segs: segs(&text, book), tables, pictures: inline, floats, rules, around, scan }
+}
+
+fn grown(r: &Box4, by: f32) -> Box4 {
+    [r[0] - by, r[1] - by, r[2] + by, r[3] + by]
+}
+
+/// Everything on a page in reading order. `area` is the left and right side of the text.
+pub fn blocks(raw: &mut Raw, area: [f32; 2], book: &mut Book) -> Vec<Block> {
+    let mut items: Vec<Item> = std::mem::take(&mut raw.segs).into_iter().map(Item::Seg).collect();
+    items.extend(std::mem::take(&mut raw.pictures).into_iter().map(Item::Picture));
+    items.extend(std::mem::take(&mut raw.tables).into_iter().map(Item::Table));
+    items.extend(std::mem::take(&mut raw.rules).into_iter().map(|(r, c)| Item::Rule(r, c)));
+    arrange(items, area, &raw.around, book, 0)
+}
+
+/// Tables without lines among these pieces of text, and the text outside of them.
+pub fn aligned_tables(mut v: Vec<Seg>, around: &Around, book: &mut Book) -> (Vec<Table>, Vec<Seg>) {
+    v.sort_by_key(|s| s.order);
+    let mut text: Vec<Ch> = vec![];
+    for s in &v {
+        if let Some(l) = text.last().cloned() {
+            text.push(Ch { s: "\n".into(), ..l });
+        }
+        text.extend(s.text.iter().cloned());
+    }
+    let grids = aligned(&text, &[]);
+    if grids.is_empty() {
+        return (vec![], v);
+    }
+    let (tables, text) = fill(text, &mut vec![], grids.into_iter().map(|g| (g, None)).collect(), around, book);
+    (tables, segs(&text, book))
 }
 
 /// `a` holds all of `b`, give or take a point.
@@ -267,11 +482,24 @@ fn merge(mut v: Vec<Box4>) -> Vec<Box4> {
 }
 
 /// Cut the pictures out of the drawn page, so masks, colors and rotation come out as seen.
-fn cut<'a>(p: &'a Page<'a>, cache: &RenderCache<'a>, areas: &[Box4], longest: f32) -> Vec<Picture> {
+/// Each comes with its place in `areas`.
+fn cut<'a>(p: &'a Page<'a>, cache: &RenderCache<'a>, areas: &[Box4], longest: f32, turn: u8) -> Vec<(usize, Picture)> {
     let scale = (200.0f32 / 72.0).min(8000.0 / longest);
     let (w, h, px) = engine::raster(p, cache, scale);
+    let (w, h, px) = match turn {
+        0 => (w, h, px),
+        t => {
+            let Some(i) = image::RgbaImage::from_raw(w as u32, h as u32, px) else { return vec![] };
+            let i = match t {
+                1 => image::imageops::rotate270(&i),
+                2 => image::imageops::rotate180(&i),
+                _ => image::imageops::rotate90(&i),
+            };
+            (i.width() as usize, i.height() as usize, i.into_raw())
+        }
+    };
     let mut out = vec![];
-    for r in areas {
+    for (k, r) in areas.iter().enumerate() {
         let edge = |v: f32, max: usize| ((v * scale).round().max(0.0) as usize).min(max);
         let (x0, y0, x1, y1) = (edge(r[0], w), edge(r[1], h), edge(r[2], w), edge(r[3], h));
         if x1 <= x0 || y1 <= y0 {
@@ -291,7 +519,7 @@ fn cut<'a>(p: &'a Page<'a>, cache: &RenderCache<'a>, areas: &[Box4], longest: f3
             _ if sharp => ("png", png),
             _ => continue,
         };
-        out.push(Picture { r: *r, ext, data });
+        out.push((k, Picture { r: *r, ext, data }));
     }
     out
 }
@@ -306,8 +534,8 @@ fn pick(t: &[Ch], keep: impl Fn(usize) -> bool) -> Vec<Ch> {
             && p.s != "\n"
         {
             let same = (mid(&p.r)[1] - mid(&c.r)[1]).abs() < (c.r[3] - c.r[1]) * 0.5;
-            let r = p.r;
-            out.push(Ch { s: if same { " " } else { "\n" }.into(), r });
+            let (r, look) = (p.r, p.look);
+            out.push(Ch { s: if same { " " } else { "\n" }.into(), r, look });
         }
         last = Some(i);
         out.push(c.clone());
@@ -361,7 +589,12 @@ fn aligned(text: &[Ch], grids: &[Grid]) -> Vec<Grid> {
     for i in order {
         let r = runs[i].r;
         match rows.last_mut() {
-            Some(o) if mid(&r)[1] - mid(&runs[o.runs[0]].r)[1] < (r[3] - r[1]) * 0.3 => {
+            // Texts beside each other may stand a little higher or lower.
+            Some(o) if {
+                let beside = o.runs.iter().all(|k| runs[*k].r[2] < r[0] || runs[*k].r[0] > r[2]);
+                mid(&r)[1] - mid(&runs[o.runs[0]].r)[1] < (r[3] - r[1]) * if beside { 0.55 } else { 0.3 }
+            } =>
+            {
                 o.r = join(&o.r, &r);
                 o.runs.push(i);
             }
@@ -371,9 +604,15 @@ fn aligned(text: &[Ch], grids: &[Grid]) -> Vec<Grid> {
     for o in &mut rows {
         o.runs.sort_by(|a, b| runs[*a].r[0].total_cmp(&runs[*b].r[0]));
     }
+    // Rows of dots belong to a table of contents, which is not a table.
+    let leads = |r: &Row| r.runs.iter().any(|i| text[runs[*i].from..runs[*i].to].iter().rev().filter(|c| !c.s.trim().is_empty()).skip_while(|c| c.s != ".").take_while(|c| c.s == ".").count() >= 4);
     let mut out = vec![];
     let mut at = 0;
     while at < rows.len() {
+        if leads(&rows[at]) {
+            at += 1;
+            continue;
+        }
         let mut best: Option<(usize, usize, Grid)> = None;
         let mut end = at + 1;
         // Long tables only need to be looked at up to a page of rows.
@@ -381,7 +620,12 @@ fn aligned(text: &[Ch], grids: &[Grid]) -> Vec<Grid> {
             let (a, b) = (&rows[end - 1], &rows[end]);
             let high = (a.r[3] - a.r[1]).min(b.r[3] - b.r[1]);
             // A large gap or a line of running text ends the table.
-            if b.r[1] - a.r[3] > high * 1.8 || (b.runs.len() == 1 && runs[b.runs[0]].n > 60) {
+            // The number of the page can stand right below a table.
+            let number = |r: &Row| r.runs.len() == 1 && runs[r.runs[0]].n <= 4 && text[runs[r.runs[0]].from..runs[r.runs[0]].to].iter().all(|c| c.s.trim().chars().all(|c| c.is_ascii_digit()));
+            if end + 1 == rows.len() && number(b) {
+                break;
+            }
+            if b.r[1] - a.r[3] > high * 1.8 || (b.runs.len() == 1 && runs[b.runs[0]].n > 60) || leads(b) {
                 break;
             }
             end += 1;
@@ -521,52 +765,87 @@ fn grid_of(text: &[Ch], runs: &[Run], rows: &[Row]) -> Option<(usize, Grid)> {
     Some((rows.iter().filter(|r| r.runs.len() > 1).count() * (n - 1), Grid { lines: false, xs, ys, cells }))
 }
 
-fn blocks(text: Vec<Ch>, mut pictures: Vec<Picture>, grids: Vec<Grid>) -> Vec<Block> {
+/// Put text and pictures into the cells of tables. Returns the tables and the text outside of them.
+fn fill(text: Vec<Ch>, pictures: &mut Vec<Picture>, grids: Vec<(Grid, Option<[u8; 3]>)>, around: &Around, book: &mut Book) -> (Vec<Table>, Vec<Ch>) {
     let mut used = vec![false; text.len()];
-    let mut tables = vec![];
-    for g in grids {
+    let mut out = vec![];
+    for (g, lines) in grids {
         let mut owner = vec![None; text.len()];
         for (i, c) in text.iter().enumerate().filter(|(i, _)| !used[*i]) {
             owner[i] = g.cells.iter().position(|a| inside(mid(&c.r), &g.area(a)));
         }
+        let own: Vec<Vec<Seg>> = (0..g.cells.len()).map(|k| segs(&pick(&text, |i| owner[i] == Some(k)), book)).collect();
+        // The same room is left on both sides of a cell.
+        let pads = own.iter().zip(&g.cells).flat_map(|(v, at)| v.iter().map(|s| s.r[0] - g.area(at)[0]));
+        let pad = pads.fold(8.0f32, f32::min).max(0.0);
         let mut cells = vec![];
-        for (k, at) in g.cells.iter().enumerate() {
-            let (own, rest) = pictures.into_iter().partition(|p| inside(mid(&p.r), &g.area(at)));
-            pictures = rest;
-            cells.push(Cell { at: *at, blocks: flow(&pick(&text, |i| owner[i] == Some(k)), own, vec![], Some(if g.lines { g.area(at)[2] } else { 0.0 })) });
+        for (v, at) in own.into_iter().zip(&g.cells) {
+            let r = g.area(at);
+            let (inner, rest) = std::mem::take(pictures).into_iter().partition(|p: &Picture| inside(mid(&p.r), &r));
+            *pictures = rest;
+            // Without lines, all text in a cell is one entry.
+            let area = [r[0] + pad, if g.lines { r[2] - pad } else { f32::MIN }];
+            let items = v.into_iter().map(Item::Seg).chain(inner.into_iter().map(Item::Picture)).collect();
+            let mut blocks = flow(items, area, &Around::default(), book, 0);
+            for b in &mut blocks {
+                if let Block::Text(p) = b {
+                    p.right = p.right.max(r[2] - pad);
+                }
+            }
+            let fits = |f: &&(Box4, [u8; 3])| inside(mid(&r), &f.0) && f.0[2].min(r[2]) - f.0[0].max(r[0]) > (r[2] - r[0]) * 0.6;
+            let fill = around.fills.iter().filter(fits).min_by(|a, b| size(&a.0).total_cmp(&size(&b.0))).map(|f| f.1);
+            cells.push(Cell { at: *at, r, blocks, fill });
         }
+        line_up(&mut cells, g.xs.len() - 1);
         for (u, o) in used.iter_mut().zip(&owner) {
             *u |= o.is_some();
         }
-        tables.push(Table {
-            r: g.all(),
-            columns: g.xs.windows(2).map(|w| w[1] - w[0]).collect(),
-            rows: g.ys.len() - 1,
-            lines: g.lines,
-            cells,
-        });
+        let steps = |v: &[f32]| v.windows(2).map(|w| w[1] - w[0]).collect();
+        out.push(Table { r: g.all(), columns: steps(&g.xs), rows: steps(&g.ys), lines, cells });
     }
-    flow(&pick(&text, |i| !used[i]), pictures, tables, None)
+    (out, pick(&text, |i| !used[i]))
 }
 
-/// Paragraphs in the order of the file, with pictures and tables placed between them.
-fn flow(text: &[Ch], pictures: Vec<Picture>, tables: Vec<Table>, edge: Option<f32>) -> Vec<Block> {
-    let mut out: Vec<Block> = paragraphs(text, edge).into_iter().map(|(s, size, r)| Block::Text(s, size, r)).collect();
-    let mut rest: Vec<Block> = pictures.into_iter().map(Block::Picture).chain(tables.into_iter().map(Block::Table)).collect();
-    rest.sort_by(|a, b| a.area()[1].total_cmp(&b.area()[1]));
-    for b in rest {
-        let r = b.area();
-        // Only text in the same column says where this belongs.
-        let near = |o: &Block| o.area()[0] < r[2] && o.area()[2] > r[0];
-        let above = out.iter().rposition(|o| near(o) && mid(&o.area())[1] <= mid(&r)[1]);
-        let below = || {
-            let v = out.iter().enumerate().filter(|(_, o)| near(o));
-            v.min_by(|a, b| a.1.area()[1].total_cmp(&b.1.area()[1])).map(|(i, _)| i)
-        };
-        let at = above.map(|i| i + 1).or_else(below).unwrap_or(out.len());
-        out.insert(at, b);
+/// Find out how the short texts in each column of a table are aligned.
+fn line_up(cells: &mut [Cell], columns: usize) {
+    for x in 0..columns {
+        let mut v: Vec<(&mut Para, Box4)> = vec![];
+        for c in cells.iter_mut().filter(|c| c.at[1] == x && c.at[3] == 1) {
+            let r = c.r;
+            if let [Block::Text(p)] = &mut c.blocks[..]
+                && p.lines == 1
+                && p.bullet.is_none()
+            {
+                v.push((p, r));
+            }
+        }
+        if v.len() < 2 {
+            continue;
+        }
+        let place = |r: &Box4, k: usize| [r[0], r[2], mid(r)[0]][k];
+        let kinds = [Align::Left, Align::Right, Align::Center];
+        let mut best: Vec<(usize, usize, f32)> = (0..3)
+            .map(|k| {
+                let all: Vec<f32> = v.iter().map(|p| place(&p.0.r, k)).collect();
+                let count = |a: f32| all.iter().filter(|b| (**b - a).abs() < 1.2).count();
+                let at = all.iter().copied().max_by_key(|a| count(*a)).unwrap();
+                (count(at), k, at)
+            })
+            .collect();
+        best.sort_by_key(|b| (std::cmp::Reverse(b.0), b.1));
+        for (p, r) in v {
+            let kind = best.iter().filter(|b| b.0 > 1).find(|b| (place(&p.r, b.1) - b.2).abs() < 1.2).map_or(Align::Left, |b| kinds[b.1]);
+            p.align = kind;
+            match kind {
+                Align::Right => (p.left, p.first, p.right) = (r[0], r[0], p.r[2]),
+                Align::Center => {
+                    let half = (mid(&p.r)[0] - r[0]).min(r[2] - mid(&p.r)[0]);
+                    (p.left, p.first, p.right) = (mid(&p.r)[0] - half, mid(&p.r)[0] - half, mid(&p.r)[0] + half);
+                }
+                _ => (p.left, p.first, p.right) = (p.r[0], p.r[0], r[2]),
+            }
+        }
     }
-    out
 }
 
 struct Grid {
@@ -669,129 +948,4 @@ fn grids(rules: &[Box4]) -> Vec<Grid> {
     let size = |g: &Grid| (g.xs[g.xs.len() - 1] - g.xs[0]) * (g.ys[g.ys.len() - 1] - g.ys[0]);
     out.sort_by(|a, b| size(b).total_cmp(&size(a)));
     out
-}
-
-const MARGIN: f32 = 54.0;
-
-struct Writer {
-    body: String,
-    media: Vec<(String, Vec<u8>)>,
-    links: String,
-    /// Space between the margins.
-    room: [f32; 2],
-}
-
-impl Writer {
-    fn blocks(&mut self, blocks: Vec<Block>, width: f32, mut new_page: bool, after: u32) {
-        let mut after_table = false;
-        for b in blocks {
-            let table = matches!(b, Block::Table(_));
-            // Word joins tables that have nothing between them.
-            if table && (new_page || after_table) {
-                self.gap(new_page);
-                new_page = false;
-            }
-            let start = if std::mem::take(&mut new_page) { "<w:pageBreakBefore/>" } else { "" };
-            match b {
-                Block::Text(s, size, _) => {
-                    let half = (size * 2.0).round().clamp(12.0, 144.0);
-                    let _ = write!(
-                        self.body,
-                        "<w:p><w:pPr>{start}<w:spacing w:after=\"{after}\"/></w:pPr><w:r><w:rPr><w:sz w:val=\"{half}\"/></w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
-                        xml(&s)
-                    );
-                }
-                Block::Picture(p) => {
-                    let (w, h) = (p.r[2] - p.r[0], p.r[3] - p.r[1]);
-                    let fit = (width / w).min(self.room[1] / h).min(1.0);
-                    let emu = |v: f32| (v * fit * 12700.0).round().max(1.0) as u64;
-                    let (x, y, n) = (emu(w), emu(h), self.media.len() + 1);
-                    let _ = write!(
-                        self.body,
-                        "<w:p><w:pPr>{start}<w:spacing w:after=\"{after}\"/></w:pPr><w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{x}\" cy=\"{y}\"/><wp:docPr id=\"{n}\" name=\"Picture {n}\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:nvPicPr><pic:cNvPr id=\"{n}\" name=\"Picture {n}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"pic{n}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{x}\" cy=\"{y}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
-                    );
-                    let _ = write!(self.links, "<Relationship Id=\"pic{n}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/image{n}.{}\"/>", p.ext);
-                    self.media.push((format!("word/media/image{n}.{}", p.ext), p.data));
-                }
-                Block::Table(t) => self.table(t, width),
-            }
-            after_table = table;
-        }
-        if after_table {
-            self.gap(false);
-        }
-    }
-
-    fn gap(&mut self, new_page: bool) {
-        let start = if new_page { "<w:pageBreakBefore/>" } else { "" };
-        let _ = write!(self.body, "<w:p><w:pPr>{start}<w:spacing w:after=\"0\"/><w:rPr><w:sz w:val=\"12\"/></w:rPr></w:pPr></w:p>");
-    }
-
-    fn table(&mut self, mut t: Table, width: f32) {
-        let fit = (width / t.columns.iter().sum::<f32>()).min(1.0);
-        let twips = |v: f32| (v * fit * 20.0).round() as u32;
-        self.body += "<w:tbl><w:tblPr>";
-        let _ = write!(self.body, "<w:tblW w:w=\"{}\" w:type=\"dxa\"/><w:tblBorders>", twips(t.columns.iter().sum()));
-        let kind = if t.lines { "single" } else { "nil" };
-        for side in ["top", "left", "bottom", "right", "insideH", "insideV"] {
-            let _ = write!(self.body, "<w:{side} w:val=\"{kind}\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>");
-        }
-        self.body += "</w:tblBorders><w:tblLayout w:type=\"fixed\"/><w:tblCellMar><w:left w:w=\"80\" w:type=\"dxa\"/><w:right w:w=\"80\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr><w:tblGrid>";
-        for c in &t.columns {
-            let _ = write!(self.body, "<w:gridCol w:w=\"{}\"/>", twips(*c));
-        }
-        self.body += "</w:tblGrid>";
-        for row in 0..t.rows {
-            self.body += "<w:tr>";
-            let mut here: Vec<&mut Cell> = t.cells.iter_mut().filter(|c| (c.at[0]..c.at[0] + c.at[2]).contains(&row)).collect();
-            here.sort_by_key(|c| c.at[1]);
-            for cell in here {
-                let [r, c, tall, wide] = cell.at;
-                let w: f32 = t.columns[c..c + wide].iter().sum();
-                let _ = write!(self.body, "<w:tc><w:tcPr><w:tcW w:w=\"{}\" w:type=\"dxa\"/>", twips(w));
-                if wide > 1 {
-                    let _ = write!(self.body, "<w:gridSpan w:val=\"{wide}\"/>");
-                }
-                if tall > 1 {
-                    self.body += if r == row { "<w:vMerge w:val=\"restart\"/>" } else { "<w:vMerge/>" };
-                }
-                self.body += "</w:tcPr>";
-                if r == row && !cell.blocks.is_empty() {
-                    self.blocks(std::mem::take(&mut cell.blocks), (w * fit - 8.0).max(4.0), false, 0);
-                } else {
-                    self.gap(false);
-                }
-                self.body += "</w:tc>";
-            }
-            self.body += "</w:tr>";
-        }
-        self.body += "</w:tbl>";
-    }
-}
-
-/// Write the pages as a Word file, on paper the size of the first page.
-pub fn docx(sheets: Vec<Sheet>) -> Vec<u8> {
-    // Word accepts paper up to 22 inches.
-    let size = sheets.first().map_or([595.0, 842.0], |s| s.size).map(|v| v.clamp(200.0, 1584.0));
-    let room = size.map(|v| v - MARGIN * 2.0);
-    let mut w = Writer { body: String::new(), media: vec![], links: String::new(), room: [room[0], room[1] - 24.0] };
-    for s in sheets {
-        let new_page = !w.body.is_empty();
-        w.blocks(s.blocks, room[0], new_page, 120);
-    }
-    let [pw, ph, m] = [size[0], size[1], MARGIN].map(|v| (v * 20.0).round() as u32);
-    let side = if pw > ph { " w:orient=\"landscape\"" } else { "" };
-    let x = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>";
-    let main = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
-    let rels = "http://schemas.openxmlformats.org/package/2006/relationships";
-    let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-    let draw = "http://schemas.openxmlformats.org/drawingml/2006";
-    let mut files = vec![
-        ("[Content_Types].xml".to_string(), format!("{x}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/><Override PartName=\"/word/document.xml\" ContentType=\"{main}\"/></Types>").into_bytes()),
-        ("_rels/.rels".to_string(), format!("{x}<Relationships xmlns=\"{rels}\"><Relationship Id=\"rId1\" Type=\"{office}/officeDocument\" Target=\"word/document.xml\"/></Relationships>").into_bytes()),
-        ("word/_rels/document.xml.rels".to_string(), format!("{x}<Relationships xmlns=\"{rels}\">{}</Relationships>", w.links).into_bytes()),
-        ("word/document.xml".to_string(), format!("{x}<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"{office}\" xmlns:wp=\"{draw}/wordprocessingDrawing\" xmlns:a=\"{draw}/main\" xmlns:pic=\"{draw}/picture\"><w:body>{}<w:sectPr><w:pgSz w:w=\"{pw}\" w:h=\"{ph}\"{side}/><w:pgMar w:top=\"{m}\" w:right=\"{m}\" w:bottom=\"{m}\" w:left=\"{m}\" w:header=\"400\" w:footer=\"400\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>", w.body).into_bytes()),
-    ];
-    files.extend(w.media);
-    zip(&files)
 }

@@ -1100,23 +1100,25 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "folio"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "crc32fast",
  "eframe",
+ "flate2",
  "hayro",
  "hayro-cmap",
  "image",
  "lopdf",
  "rfd",
  "similar",
+ "unicode-normalization",
  "wgpu",
  "windows 0.101.0",
 ]
 
 [[package]]
 name = "folio-setup"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "windows 0.101.0",
 ]

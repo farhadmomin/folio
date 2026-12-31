@@ -323,7 +323,8 @@ impl Folio {
                 ui.set_width(420.0);
                 ui.horizontal(|ui| {
                     ui.label("Start with");
-                    if ui.button("Page numbers").clicked() { h.text = Default::default(); h.text[4] = "Page {page} of {pages}".into(); h.at = 4; }
+                    if ui.button("Page numbers").clicked() { h.text = Default::default(); h.text[4] = "{page}".into(); h.at = 4; }
+                    if ui.button(format!("Page 1 of {}", self.pages.len())).clicked() { h.text = Default::default(); h.text[4] = "Page {page} of {pages}".into(); h.at = 4; }
                     if ui.button("Bates numbers").on_hover_text("A number of its own for every page, as used for legal files").clicked() { h.text = Default::default(); h.text[5] = "{bates}".into(); h.at = 5; }
                     if ui.button("Name and date").clicked() { h.text = Default::default(); (h.text[0], h.text[2], h.at) = ("{file}".into(), "{date}".into(), 0); }
                 });

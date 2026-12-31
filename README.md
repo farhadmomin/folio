@@ -101,7 +101,8 @@ PDF annotations, so other programs show them too.
 
 ## Headers, page numbers and watermarks
 
-**Numbering** puts text in six places at the top and bottom of the chosen pages: page numbers, the date, the file name, or
+**Numbering** puts text in six places at the top and bottom of the chosen pages: page numbers, as `2` or as
+`Page 2 of 66`, the date, the file name, or
 **Bates numbers** (a number of its own for every page, with a prefix, as used for legal files). **Watermark** puts words or a
 picture across the pages. Both can be replaced or removed later, if Folio made them. They use Western European letters.
 
@@ -211,9 +212,20 @@ turn the stack over, then prints the backs. Try it with 4 pages first to learn w
 scan, and follows pages that were scanned slightly crooked. Languages come from Windows settings. Text is
 stored in Western European characters only.
 
-**Convert** to Word keeps paragraphs, type sizes, pictures, and tables whose rows and columns are drawn with
-lines, including merged cells. It does not copy the exact layout, fonts or colors. Tables without lines
-are guessed from three or more rows with aligned columns, so check them: some may be missed or wrongly made. Charts and drawings made of shapes become pictures, with their labels inside the picture. For scans, run OCR first. Opening a picture or a Word file turns it into a new PDF; Word files need Microsoft Word installed.
+**Convert** to Word gives text you can go on writing in, set out like the PDF: paragraphs, columns, indents and
+spacing, bold, italic and underlined text, sizes, colors, bulleted lists, links, tables with merged cells, and
+pictures. Text that repeats at the top and bottom of the pages becomes real headers and footers, with page numbers
+that count by themselves.
+
+- It is a close copy, not an exact one. A line can break at another word, and a very full page can run over onto the
+  next. If a font of the PDF is not installed, the most similar one is used, with letters made wider or narrower to fit.
+- Tables without lines are guessed from three or more rows with aligned columns, so check them: some may be missed or
+  wrongly made.
+- Charts and drawings made of shapes become pictures, with their labels inside the picture. Lines between columns, the
+  boxes of form fields, and signs that the PDF gives no letter for are left out.
+- For scans, run OCR first.
+
+Opening a picture or a Word file turns it into a new PDF; Word files need Microsoft Word installed.
 
 ## Install
 
@@ -235,6 +247,8 @@ unknown publisher.
 | Ctrl+F, Enter | Find, next match |
 | Ctrl+R, Ctrl+Shift+R | Turn this page right or left while reading |
 | Ctrl+wheel, Ctrl+plus, Ctrl+minus, Ctrl+0 | Zoom, fit width |
+| Up, Down | Scroll |
+| Left, Right | Previous or next page. Scroll sideways when the page is wider than the window |
 | Page Up, Page Down, Home, End | Move between pages |
 | Ctrl+B | Add a bookmark here |
 | Alt+Left | Back, after a link or bookmark |
@@ -261,7 +275,8 @@ unknown publisher.
 - `src/forms.rs`: reads and fills in form fields. `src/sign.rs`: forms and signatures in the window.
 - `src/dialogs.rs`: the print, OCR and convert dialogs. `src/pick.rs`: the page choices they share.
 - `src/print.rs`, `src/ocr.rs`, `src/convert.rs`: the work behind each dialog.
-- `src/word.rs`: finds pictures, drawings and tables, and writes the Word file.
+- `src/word.rs`: finds pictures, drawings and tables for Word. `src/layout.rs`: finds columns, lines and paragraphs.
+  `src/fonts.rs`: picks similar fonts. `src/docx.rs`: writes the Word file.
 - `src/tests.rs`: page, annotation and text checks, plus simulated mouse and keyboard use.
 
 Text added with the Text tool uses Helvetica and Western European characters; other characters become `?`.
