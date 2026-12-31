@@ -82,12 +82,13 @@ impl Folio {
         ui.separator();
         if ui.checkbox(&mut self.remember, "Reopen where I left off").on_hover_text("Turning this off also deletes the places kept so far").changed() {
             store::set_remember(&store::folder(), self.remember);
-            self.kept = None;
+            (self.kept, self.recent, self.recent_rx) = (None, None, None);
         }
         let mut tabs = store::tabs(&store::folder());
         if ui.checkbox(&mut tabs, "Open PDFs in tabs").on_hover_text("When off, a PDF opened from a folder gets a window of its own").changed() { store::set_tabs(&store::folder(), tabs); }
         if ui.button("Delete cache").on_hover_text("Forget where each PDF was left. Your PDFs are not touched").clicked() {
             let n = store::clear(&store::folder());
+            (self.recent, self.recent_rx) = (None, None);
             // Not written again until the page is moved.
             self.msg = format!("Cache deleted: {n} remembered {}.", if n == 1 { "place" } else { "places" });
         }
@@ -115,12 +116,12 @@ impl Folio {
             ui.painter().set(back, egui::Shape::rect_filled(area.expand(2.0), 9.0, ui.visuals().faint_bg_color));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(some, |ui| {
-                    if icons::button(ui, icons::FIND, "Find", "Ctrl+F", self.find_open).clicked() { self.find_open = !self.find_open; }
+                    if icons::button(ui, icons::FIND, "Find", "Ctrl+F", self.find_open).clicked() { self.find_open = !self.find_open; self.find_focus = self.find_open; }
                     if icons::button(ui, icons::PRINT, "Print", "Ctrl+P", false).clicked() { self.ask_print(); }
                     if icons::button(ui, icons::SAVE, "Save", "Ctrl+S", false).clicked() { self.commit_text(); self.save(false); }
                 });
-                ui.add_enabled_ui(!self.redo.is_empty(), |ui| if icons::button(ui, icons::REDO, "Redo", "Ctrl+Y", false).clicked() { self.step(false); });
-                ui.add_enabled_ui(!self.undo.is_empty(), |ui| if icons::button(ui, icons::UNDO, "Undo", "Ctrl+Z", false).clicked() { self.step(true); });
+                ui.add_enabled_ui(!self.redo.is_empty(), |ui| if icons::button(ui, icons::REDO, "Redo", "Ctrl+Y", false).clicked() { self.commit_text(); self.step(false); });
+                ui.add_enabled_ui(!self.undo.is_empty(), |ui| if icons::button(ui, icons::UNDO, "Undo", "Ctrl+Z", false).clicked() { self.commit_text(); self.step(true); });
                 let state = [(self.lock.is_some(), "protected"), (self.dirty, "edited")].iter().filter(|s| s.0).map(|s| s.1).collect::<Vec<_>>().join(", ");
                 if some && (!self.tabbed || !state.is_empty()) {
                     let n = self.path.as_ref().and_then(|p| p.file_name()).map_or("New document".into(), |n| n.to_string_lossy().into_owned());
@@ -198,7 +199,7 @@ impl Folio {
                 }
                 Panel::Redact => {
                     self.tool_rows(ui, &[(Tool::Redact, icons::REDACT, "Mark areas", "X")]);
-                    if icons::row(ui, icons::FIND, "Find words to mark", "Ctrl+F", self.find_open).clicked() { self.find_open = true; }
+                    if icons::row(ui, icons::FIND, "Find words to mark", "Ctrl+F", self.find_open).clicked() { (self.find_open, self.find_focus) = (true, true); }
                     note(ui, "Drag over what should go, then press Remove at the bottom. It is deleted from the PDF for good.");
                 }
                 Panel::Convert => {
@@ -272,6 +273,8 @@ impl Folio {
     }
 
     fn organize(&mut self, ui: &mut egui::Ui) {
+        // Text still being typed is put on the page before the pages change.
+        if ui.rect_contains_pointer(ui.max_rect()) && ui.input(|i| i.pointer.any_pressed()) { self.commit_text(); }
         let (n, len) = (self.cur, self.pages.len());
         ui.horizontal(|ui| { ui.add_space(10.0); ui.label(RichText::new(format!("Page {}", n + 1)).weak()); });
         if icons::row(ui, icons::TURN, "Rotate right", "", false).clicked() { self.arrange(|d| edit::rotate(d, n, 90)); }
@@ -367,7 +370,12 @@ impl Folio {
             ui.add_enabled_ui(self.cur > 0, |ui| if icons::button(ui, icons::UP, "Previous page", "Page Up", false).clicked() { self.goto = Some(self.cur - 1); });
             ui.label(RichText::new(self.pages.len().to_string()).size(12.0).weak());
             ui.visuals_mut().text_edit_bg_color = Some(if ui.visuals().dark_mode { Color32::from_gray(44) } else { Color32::from_gray(236) });
-            let r = ui.add(egui::TextEdit::singleline(&mut self.goto_text).hint_text(RichText::new((self.cur + 1).to_string()).color(ui.visuals().text_color())).align(egui::Align2::CENTER_CENTER).desired_width(26.0));
+            // Long numbers are written smaller, so that they still fit.
+            let now = (self.cur + 1).to_string();
+            let size = match now.len().max(self.goto_text.len()) { 0..=2 => 13.0, 3 => 11.5, 4 => 9.5, _ => 8.0 };
+            let hint = RichText::new(now).size(size).color(ui.visuals().text_color());
+            let r = ui.add(egui::TextEdit::singleline(&mut self.goto_text).font(egui::FontId::proportional(size)).hint_text(hint).align(egui::Align2::CENTER_CENTER).margin(egui::Margin::symmetric(2, 2)).desired_width(30.0));
+            icons::note(ui, "Page number", r.rect);
             if r.on_hover_text("Type a page number and press Enter").lost_focus() {
                 if let Ok(n) = self.goto_text.trim().parse::<usize>() { self.goto = Some(n.clamp(1, self.pages.len()) - 1); }
                 self.goto_text.clear();
@@ -382,13 +390,38 @@ impl Folio {
     /// Nothing is open yet.
     pub fn welcome(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
-            ui.add_space((ui.available_height() / 2.0 - 70.0).max(10.0));
+            let list = self.recent.as_ref().map_or(0, |r| r.len());
+            ui.add_space((ui.available_height() / 2.0 - 70.0 - list as f32 * 15.0).max(10.0));
             ui.label(RichText::new("Open a PDF to start").size(22.0));
             ui.add_space(4.0);
             ui.label(RichText::new("Or drop a PDF, picture or Word file here").weak());
             ui.add_space(14.0);
             let b = egui::Button::new(RichText::new("Open a file").size(15.0).color(Color32::WHITE)).fill(ACCENT).min_size(vec2(130.0, 36.0));
             if ui.add(b).on_hover_text("Ctrl+O").clicked() { self.ask_open(); }
+            // A folder on a network that is not there can take long to answer, so the list is made beside the window.
+            if self.recent.is_none() && self.recent_rx.is_none() && self.remember {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(store::recent(&store::folder(), 8));
+                    ctx.request_repaint();
+                });
+                self.recent_rx = Some(rx);
+            }
+            if let Some(r) = self.recent_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+                (self.recent, self.recent_rx) = (Some(r), None);
+            }
+            let recent = self.recent.clone().unwrap_or_default();
+            if recent.is_empty() { return; }
+            ui.add_space(26.0);
+            ui.label(RichText::new("Read last").size(12.0).weak());
+            ui.add_space(4.0);
+            for p in recent {
+                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let b = egui::Button::new(RichText::new(&name).size(14.0)).frame(false).truncate();
+                let r = ui.add_sized([ui.available_width().min(420.0), 26.0], b);
+                if r.on_hover_text(p.to_string_lossy()).clicked() { self.request_open(vec![p]); }
+            }
         });
     }
 
@@ -487,9 +520,15 @@ impl Folio {
             let down = icons::button(ui, icons::DOWN, "Next", "Enter", false).clicked();
             let up = icons::button(ui, icons::UP, "Previous", "", false).clicked();
             let r = ui.add(egui::TextEdit::singleline(&mut self.find).hint_text("Find in document").desired_width(240.0));
-            if self.find.is_empty() { r.request_focus(); }
+            if std::mem::take(&mut self.find_focus) {
+                // Typing replaces the words searched for last.
+                r.request_focus();
+                let mut s = egui::TextEdit::load_state(ui.ctx(), r.id).unwrap_or_default();
+                s.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(self.find.chars().count()))));
+                s.store(ui.ctx(), r.id);
+            }
             if r.changed() {
-                self.hit = 0;
+                (self.hit, self.fresh) = (0, true);
                 for p in 0..self.pages.len() {
                     if !self.text.contains_key(&p) { self.request(p, crate::Kind::Text, 1.0); }
                 }
@@ -498,8 +537,10 @@ impl Folio {
             }
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if enter { r.request_focus(); }
-            if up { self.jump(-1); }
-            if down || enter { self.jump(1); }
+            if up || down || enter {
+                self.fresh = false;
+                self.jump(if up { -1 } else { 1 });
+            }
             if !self.find.is_empty() {
                 ui.label(if self.hits.is_empty() { "No matches".into() } else { format!("{} of {}", self.hit + 1, self.hits.len()) });
             }

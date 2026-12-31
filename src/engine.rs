@@ -33,6 +33,8 @@ pub struct Look {
     pub slant: bool,
     /// Quarter turns to the right.
     pub turn: u8,
+    /// Neither level nor upright, as a word printed across the page.
+    pub askew: bool,
 }
 
 /// What the commands of the page say about its letters, found by place and code.
@@ -543,7 +545,7 @@ impl<'a> Device<'a> for TextDevice<'_> {
                         (false, false) => 3,
                     };
                     let size = (up.hypot() * 20.0).round() as f32 / 20.0;
-                    look = self.look(Look { face: told.faces.get(&spot(at, g.char_code())).copied(), size, color, heavy: false, slant, turn });
+                    look = self.look(Look { face: told.faces.get(&spot(at, g.char_code())).copied(), size, color, heavy: false, slant, turn, askew: along.x.abs().min(along.y.abs()) > along.hypot() * 0.2 });
                 }
                 self.glyphs.push(Placed { s, at, em: along.hypot().clamp(0.5, 1000.0), along: along.normalize(), up, wide, look });
             }

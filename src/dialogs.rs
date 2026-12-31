@@ -36,6 +36,8 @@ struct Shown {
     layout: print::Layout,
 }
 
+static LAST: std::sync::Mutex<Option<(String, i16, Sides, bool)>> = std::sync::Mutex::new(None);
+
 pub struct PrintUi {
     printers: Vec<String>,
     at: usize,
@@ -94,9 +96,23 @@ impl PrintUi {
             shown: None,
             rx: None,
         };
+        // The printer, paper and sides of the last print are offered again, until Folio is closed.
+        let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((name, ..)) = &last && let Some(i) = s.printers.iter().position(|p| p == name) {
+            s.at = i;
+        }
         s.printer_changed();
+        if let Some((name, paper, sides, fine)) = last && s.printers.get(s.at) == Some(&name) {
+            if paper != s.paper && s.sizes.iter().any(|z| z.id == paper) && let Some(old) = &s.settings {
+                let new = old.with(&name, Some(paper), None);
+                s.adopt(Some(new));
+            }
+            if sides == Sides::ByHand || s.two_sided { s.set_sides(sides); }
+            s.fine = fine;
+        }
         s
     }
+
 
     fn printer_changed(&mut self) {
         let Some(p) = self.printers.get(self.at) else { return };
@@ -375,6 +391,8 @@ pub enum Dialog {
 pub enum Done {
     Message(String),
     Turn(print::Job),
+    /// The backs were not printed, so they are offered again.
+    Backs(print::Job, bool, String),
     Words(Vec<(usize, Vec<ocr::Word>)>),
     /// A new, unsaved document.
     New(Vec<u8>),
@@ -387,11 +405,13 @@ pub struct Work {
     done: Arc<AtomicUsize>,
     cancel: Arc<AtomicBool>,
     rx: Receiver<Result<Done, String>>,
+    /// It can be stopped although there is nothing to count.
+    stop: bool,
 }
 
 impl Work {
     pub fn can_cancel(&self) -> bool {
-        self.total > 0
+        self.total > 0 || self.stop
     }
 }
 
@@ -413,7 +433,7 @@ impl Folio {
         });
         self.dialog = None;
         self.msg.clear();
-        self.work = Some(Work { label, total, done, cancel, rx });
+        self.work = Some(Work { label, total, done, cancel, rx, stop: false });
     }
 
     pub fn open_print(&mut self) {
@@ -422,6 +442,7 @@ impl Folio {
     }
 
     pub fn open_ocr(&mut self) {
+        if !self.may(lopdf::Permissions::MODIFIABLE, "changes") { return; }
         self.pick = Pick::default();
         self.dialog = Some(Dialog::Ocr { languages: ocr::languages(), at: 0, skip: true });
     }
@@ -443,9 +464,10 @@ impl Folio {
 
     pub fn import(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
         if files.len() == 1 && convert::is(&files[0], convert::WORD) {
-            self.start(ctx, "Converting with Word", 0, move |_, _| convert::from_word(&files[0]).map(Done::New));
+            self.start(ctx, "Converting with Word", 0, move |_, c| convert::word(&files[0], c).map(Done::New));
+            if let Some(w) = &mut self.work { w.stop = true; }
         } else {
-            self.start(ctx, "Reading pictures", 0, move |_, _| convert::from_images(&files).map(Done::New));
+            self.start(ctx, "Reading pictures", files.len(), move |d, c| convert::pictures(&files, d, c).map(Done::New));
         }
     }
 
@@ -464,6 +486,7 @@ impl Folio {
             Err(e) => self.msg = e,
             Ok(Done::Message(m)) => self.msg = m,
             Ok(Done::Turn(b)) => self.dialog = Some(Dialog::Turn(b, true)),
+            Ok(Done::Backs(b, reverse, why)) => (self.dialog, self.msg) = (Some(Dialog::Turn(b, reverse)), why),
             Ok(Done::New(b)) => {
                 if self.show(Arc::new(b)) {
                     (self.undo, self.redo, self.path, self.dirty, self.lock) = (vec![], vec![], None, true, None);
@@ -539,13 +562,15 @@ impl Folio {
                 ui.add_space(6.0);
                 if w.total > 0 {
                     ui.add(egui::ProgressBar::new(n as f32 / w.total as f32).text(format!("{n} of {}", w.total)));
+                } else {
+                    ui.spinner();
+                }
+                if w.can_cancel() {
                     ui.add_space(6.0);
                     let stopping = w.cancel.load(Ordering::Relaxed);
                     if ui.add_enabled(!stopping, egui::Button::new(if stopping { "Stopping" } else { "Cancel" })).clicked() {
                         w.cancel.store(true, Ordering::Relaxed);
                     }
-                } else {
-                    ui.spinner();
                 }
             });
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -642,7 +667,12 @@ impl Folio {
                                 job.sides = (0..o.copies).flat_map(|_| one.clone()).collect();
                             }
                             let ctx = ctx.clone();
-                            go = Some(Box::new(move |me| me.send(&ctx, job, bytes, backs)));
+                            let chosen = o.printers.get(o.at).cloned().map(|p| (p, o.paper, o.sides, o.fine));
+                            go = Some(Box::new(move |me| {
+                                // Kept for the next print.
+                                *LAST.lock().unwrap_or_else(|e| e.into_inner()) = chosen;
+                                me.send(&ctx, job, bytes, backs)
+                            }));
                         }
                         Ok(_) => {}
                     }
@@ -654,11 +684,19 @@ impl Folio {
                     ui.checkbox(&mut job.layout.flip, "Print the backs upside down").on_hover_text("Needed for booklets and wide pages if you turn the stack over its long edge");
                     ui.label(RichText::new("New to this printer? Try a 4-page print first to learn which way the stack goes.").weak());
                     verb = "Print backs";
-                    let (mut job, ctx) = (job.clone(), ctx.clone());
-                    if *reverse {
+                    let (again, mut job, ctx, reverse) = (job.clone(), job.clone(), ctx.clone(), *reverse);
+                    if reverse {
                         job.sides.reverse();
                     }
-                    go = Some(Box::new(move |me| me.send(&ctx, job, bytes, None)));
+                    go = Some(Box::new(move |me| {
+                        me.start(&ctx, "Printing", job.sides.len(), move |d, c| {
+                            Ok(match print::run(&bytes, &job, d, c) {
+                                Ok(()) => Done::Message(format!("Sent to {}", job.printer)),
+                                // The fronts are on paper already.
+                                Err(e) => Done::Backs(again, reverse, e),
+                            })
+                        })
+                    }));
                 }
                 Dialog::Ocr { languages, at, skip } => {
                     ui.heading("Recognize text");
@@ -714,7 +752,7 @@ impl Folio {
                     } else if *to == To::Pdf {
                         ui.label(RichText::new("Saves the chosen pages as a separate PDF.").weak());
                     } else {
-                        let note = if *to == To::Word { "Keeps text, pictures, charts and tables, but not the exact layout. Tables without lines are guessed from aligned columns." } else { "Plain text only." };
+                        let note = if *to == To::Word { "Gives a Word file that looks like the PDF, with its columns, lists, tables, pictures, headers and footers. It is a close copy, not an exact one." } else { "Plain text only." };
                         ui.label(RichText::new(format!("{note} For scans, run OCR first.")).weak());
                     }
                     match pages {
@@ -801,14 +839,25 @@ impl Folio {
             Some(dialog)
         };
         if run {
+            let ver = self.ver;
             if let Some(Dialog::Certify(c)) = &old { self.certify(c); }
             if let Some(g) = go {
                 g(self);
             }
+            // Nothing came of it, so the choices are still there to try again.
+            let failed = match &old {
+                Some(Dialog::Certify(_)) => self.ver == ver,
+                Some(Dialog::Convert { .. }) => self.work.is_none(),
+                _ => false,
+            };
+            if failed && self.dialog.is_none() { self.dialog = old; }
         }
     }
 
     fn convert(&mut self, ctx: &egui::Context, bytes: Bytes, pages: Vec<usize>, to: To, dpi: f32) {
+        // The kind may have been changed in the dialog, and not every kind is allowed for every PDF.
+        let need = if to == To::Pdf { lopdf::Permissions::empty() } else { lopdf::Permissions::COPYABLE };
+        if !self.may(need, "copying") { return; }
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).map_or("document".into(), |s| s.to_string_lossy().into_owned());
         if matches!(to, To::Png | To::Jpeg) {
             let Some(dir) = rfd::FileDialog::new().set_title("Folder for the images").pick_folder() else { return };
@@ -824,8 +873,12 @@ impl Folio {
         let name = match to { To::Word => "Word document", To::Pdf => "PDF", _ => "Text file" };
         let stem = if to == To::Pdf { format!("{stem}-pages") } else { stem };
         let Some(out) = rfd::FileDialog::new().add_filter(name, &[to.ext()]).set_file_name(format!("{stem}.{}", to.ext())).save_file() else { return };
-        self.start(ctx, "Converting", pages.len(), move |d, c| {
+        // Taking pages out is one step, so there is nothing to count.
+        self.start(ctx, "Converting", if to == To::Pdf { 0 } else { pages.len() }, move |d, c| {
             let data = document(&bytes, &pages, to, d, c)?;
+            if c.load(Ordering::Relaxed) {
+                return Err("Conversion cancelled.".into());
+            }
             std::fs::write(&out, data).map_err(|e| format!("Could not save: {e}"))?;
             Ok(Done::Message(format!("Saved {}", out.file_name().unwrap_or_default().to_string_lossy())))
         });
@@ -858,7 +911,9 @@ pub fn document(bytes: &Bytes, pages: &[usize], to: To, done: &AtomicUsize, canc
             let tf = page.initial_transform(true).to_kurbo();
             let web = |l: &crate::links::Link| if let crate::links::Target::Web(u) = &l.to { Some((crate::links::on_screen(l.r, tf), u.clone())) } else { None };
             let links: Vec<_> = links.get(&p).into_iter().flatten().filter_map(web).collect();
-            sheets.push(word::read(page, &cache, &told, &links, &mut book));
+            // One page that cannot be read must not look like a fault of the whole file.
+            let read = catch_unwind(AssertUnwindSafe(|| word::read(page, &cache, &told, &links, &mut book)));
+            sheets.push(read.map_err(|_| format!("Page {} could not be converted. Leave it out with a page range.", p + 1))?);
         } else {
             all.push(engine::text_of(page));
         }

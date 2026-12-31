@@ -69,7 +69,8 @@ pub fn images(bytes: &Arc<Vec<u8>>, pages: &[usize], names: &[PathBuf], dpi: f32
         }
         let p = pdf.pages().get(n).ok_or("Page not found")?;
         let (w, h) = p.render_dimensions();
-        let (w, h, px) = engine::raster(p, &cache, (dpi / 72.0).min(16000.0 / w.max(h)));
+        // A poster at full sharpness would need more memory than the computer may have.
+        let (w, h, px) = engine::raster(p, &cache, (dpi / 72.0).min(16000.0 / w.max(h)).min((80e6 / (w * h).max(1.0)).sqrt()));
         let rgb: Vec<u8> = px.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect();
         let img = image::RgbImage::from_raw(w as u32, h as u32, rgb).ok_or("Could not draw the page")?;
         let mut out = vec![];
@@ -143,15 +144,51 @@ pub fn zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-/// One page per picture, no larger than A4.
+/// Where the pictures of a TIFF file start. A scan of many pages is kept as one file with one picture for each page.
+fn tiff_pages(raw: &[u8]) -> Vec<u32> {
+    let little = match raw.get(..4) {
+        Some(b"II*\0") => true,
+        Some(b"MM\0*") => false,
+        _ => return vec![],
+    };
+    let num = |at: usize, n: usize| -> Option<usize> {
+        let b = raw.get(at..at + n)?;
+        Some(if little { b.iter().rev().fold(0, |a, x| a << 8 | *x as usize) } else { b.iter().fold(0, |a, x| a << 8 | *x as usize) })
+    };
+    let (mut out, mut at) = (vec![], num(4, 4));
+    // A damaged file may lead in circles.
+    while let Some(a) = at.filter(|a| *a > 0 && !out.contains(&(*a as u32)) && out.len() < 5000) {
+        let Some(n) = num(a, 2) else { break };
+        out.push(a as u32);
+        at = num(a + 2 + n * 12, 4);
+    }
+    out
+}
+
+#[cfg(test)]
 pub fn from_images(files: &[PathBuf]) -> Result<Vec<u8>, String> {
+    pictures(files, &AtomicUsize::new(0), &AtomicBool::new(false))
+}
+
+/// One page per picture, no larger than A4.
+pub fn pictures(files: &[PathBuf], done: &AtomicUsize, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
     let mut d = Document::with_version("1.5");
     let root = d.new_object_id();
     let mut kids: Vec<Object> = vec![];
     for f in files {
         let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let bad = |e: &dyn std::fmt::Display| format!("Could not read {name}: {e}");
-        let raw = std::fs::read(f).map_err(|e| bad(&e))?;
+        let mut raw = std::fs::read(f).map_err(|e| bad(&e))?;
+        let pages = tiff_pages(&raw);
+        let little = raw.first() == Some(&b'I');
+      for at in pages.iter().map(|p| Some(*p)).chain(pages.is_empty().then_some(None)) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Stopped. No PDF was made.".into());
+        }
+        if let Some(a) = at {
+            // The file is read as if this page were its first.
+            raw[4..8].copy_from_slice(&if little { a.to_le_bytes() } else { a.to_be_bytes() });
+        }
         let reader = ImageReader::new(Cursor::new(&raw)).with_guessed_format().map_err(|e| bad(&e))?;
         let jpeg = reader.format() == Some(ImageFormat::Jpeg);
         let mut dec = reader.into_decoder().map_err(|e| bad(&e))?;
@@ -160,6 +197,7 @@ pub fn from_images(files: &[PathBuf]) -> Result<Vec<u8>, String> {
         let ((mut w, mut h), mut gray) = (dec.dimensions(), kind == image::ColorType::L8);
         // A plain JPEG goes in untouched, so it loses no quality.
         let keep = jpeg && turn == Orientation::NoTransforms && jpeg_parts(&raw).is_some_and(|n| n == if gray { 1 } else { 3 });
+        let mut exact = false;
         let data = if keep {
             raw.clone()
         } else {
@@ -175,6 +213,13 @@ pub fn from_images(files: &[PathBuf]) -> Result<Vec<u8>, String> {
             let rgb = image::RgbImage::from_raw(w, h, rgb).ok_or("Could not read the picture")?;
             let mut out = vec![];
             JpegEncoder::new_with_quality(&mut out, 93).encode_image(&rgb).map_err(|e| bad(&e))?;
+            // Screenshots and drawings stay exactly as they are, where that does not make the file much larger.
+            let mut z = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::new(6));
+            z.write_all(rgb.as_raw()).map_err(|e| bad(&e))?;
+            let packed = z.finish().map_err(|e| bad(&e))?;
+            if packed.len() <= out.len() + out.len() / 4 {
+                (out, exact) = (packed, true);
+            }
             out
         };
         let (long, short) = if w > h { (w, h) } else { (h, w) };
@@ -184,7 +229,7 @@ pub fn from_images(files: &[PathBuf]) -> Result<Vec<u8>, String> {
             dictionary! {
                 "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64,
                 "ColorSpace" => if gray { "DeviceGray" } else { "DeviceRGB" },
-                "BitsPerComponent" => 8, "Filter" => "DCTDecode",
+                "BitsPerComponent" => 8, "Filter" => if exact { "FlateDecode" } else { "DCTDecode" },
             },
             data,
         ));
@@ -197,6 +242,8 @@ pub fn from_images(files: &[PathBuf]) -> Result<Vec<u8>, String> {
             })
             .into(),
         );
+      }
+        done.fetch_add(1, Ordering::Relaxed);
     }
     if kids.is_empty() {
         return Err("No pictures were chosen.".into());
@@ -223,30 +270,61 @@ fn jpeg_parts(b: &[u8]) -> Option<u8> {
     None
 }
 
-/// Convert a document with the installed copy of Microsoft Word.
+#[cfg(test)]
 pub fn from_word(f: &Path) -> Result<Vec<u8>, String> {
+    word(f, &AtomicBool::new(false))
+}
+
+/// Convert a document with the installed copy of Microsoft Word.
+pub fn word(f: &Path, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     use std::os::windows::process::CommandExt;
     let out = std::env::temp_dir().join(format!("folio-{}-{}.pdf", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+    let started = out.with_extension("txt");
     let _ = std::fs::remove_file(&out);
     // Paths travel in the environment, so odd file names cannot become commands. Macros stay off.
+    // A password is given so that a protected file fails at once: Word would ask for it in a window nobody sees.
+    // The copy of Word started here is written down, so that it can be closed if the work is stopped.
     let script = "$ErrorActionPreference='Stop'; \
+        $old=@(Get-Process WINWORD -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }); \
         try { $w=New-Object -ComObject Word.Application } catch { exit 7 } \
+        try { (@(Get-Process WINWORD -ErrorAction SilentlyContinue | Where-Object { $old -notcontains $_.Id } | ForEach-Object { $_.Id }) -join ' ') | Set-Content -LiteralPath $env:FOLIO_STARTED } catch {} \
         try { $w.Visible=$false; $w.DisplayAlerts=0; $w.AutomationSecurity=3; \
-        $d=$w.Documents.Open($env:FOLIO_IN,$false,$true,$false); \
+        $d=$w.Documents.Open($env:FOLIO_IN,$false,$true,$false,'no password'); \
         $d.ExportAsFixedFormat($env:FOLIO_OUT,17); $d.Close(0) } finally { $w.Quit([ref]0) }";
-    let r = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("FOLIO_IN", f)
-        .env("FOLIO_OUT", &out)
-        .creation_flags(0x0800_0000) // No console window.
-        .output()
-        .map_err(|e| e.to_string())?;
+    let shell = |script: &str| {
+        let mut c = std::process::Command::new("powershell.exe");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", script]).creation_flags(0x0800_0000); // No console window.
+        c
+    };
+    let mut run = shell(script).env("FOLIO_IN", f).env("FOLIO_OUT", &out).env("FOLIO_STARTED", &started).spawn().map_err(|e| e.to_string())?;
+    let status = loop {
+        match run.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if !cancel.load(Ordering::Relaxed) => std::thread::sleep(std::time::Duration::from_millis(80)),
+            _ => break None,
+        }
+    };
+    if status.is_none() {
+        // Word may still be starting. It is let in first, or it would stay behind unseen with nobody to close it.
+        for _ in 0..250 {
+            if started.exists() || !matches!(run.try_wait(), Ok(None)) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        let _ = run.kill();
+        let _ = run.wait();
+        // Only a copy of Word without a window is closed: one the person works in always has a window.
+        let ids: String = std::fs::read_to_string(&started).unwrap_or_default().chars().filter(|c| c.is_ascii_digit() || *c == ' ').collect();
+        let stop = "foreach ($i in ($env:FOLIO_IDS -split ' ')) { if ($i) { Get-Process -Id $i -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'WINWORD' -and $_.MainWindowHandle -eq 0 } | Stop-Process -Force } }";
+        let _ = shell(stop).env("FOLIO_IDS", ids).status();
+    }
     let pdf = std::fs::read(&out);
     let _ = std::fs::remove_file(&out);
-    match pdf {
-        Ok(b) if r.status.success() => Ok(b),
-        _ if r.status.code() == Some(7) => Err("Opening Word documents needs Microsoft Word.".into()),
-        _ => Err("Word could not convert this file.".into()),
+    let _ = std::fs::remove_file(&started);
+    match (status, pdf) {
+        (None, _) => Err("Stopped. The Word file was not opened.".into()),
+        (Some(s), Ok(b)) if s.success() => Ok(b),
+        (Some(s), _) if s.code() == Some(7) => Err("Opening Word documents needs Microsoft Word.".into()),
+        _ => Err("Word could not convert this file. If it is protected with a password, take the password off in Word first.".into()),
     }
 }

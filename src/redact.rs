@@ -21,6 +21,8 @@ pub struct Report {
     /// Notes, links and form fields that were removed.
     pub notes: usize,
     pub attachments: bool,
+    /// A picture that was covered is drawn somewhere else too, and is whole there.
+    pub shared: bool,
 }
 
 type Fix = (Range<usize>, String);
@@ -105,6 +107,7 @@ pub fn redact(bytes: &Arc<Vec<u8>>, marks: &[(usize, [f32; 4])]) -> Res<(Vec<u8>
     if !old.is_empty() {
         unshare(&mut d, &old)?;
         d.prune_objects();
+        rep.shared = old.iter().any(|i| d.objects.contains_key(i));
     }
     rep.attachments = d.catalog().ok().is_some_and(|c| sub(&d, c, b"Names").has(b"EmbeddedFiles"));
     let out = Arc::new(edit::save(&mut d)?);
@@ -298,6 +301,11 @@ impl Cleaner<'_> {
                         continue;
                     }
                     let Some(id) = c.name.as_ref().and_then(|n| images.get(n).ok()?.as_reference().ok()) else { continue };
+                    // A group of drawings that could not be opened may hold anything, so it is not passed by.
+                    let form = self.d.get_object(id).ok().and_then(|o| o.as_stream().ok()).is_some_and(|s| s.dict.get(b"Subtype").and_then(Object::as_name).is_ok_and(|n| n == b"Form"));
+                    if form {
+                        return Err("A part of the page could not be read.".into());
+                    }
                     let b = tf.transform_rect_bbox(Rect::new(0.0, 0.0, 1.0, 1.0));
                     if self.marks.iter().any(|m| holds(*m, b)) {
                         self.fixes[me].push((r, String::new()));
@@ -837,9 +845,19 @@ fn other_copies(d: &mut Document, on: &HashSet<ObjectId>, words: &[String]) {
     }).collect();
     let info = d.trailer.get(b"Info").ok().and_then(|o| o.as_reference().ok());
     let facts: Vec<Vec<u8>> = info.and_then(|i| d.get_dictionary(i).ok()).into_iter().flatten().filter(|v| found(direct(d, v.1))).map(|v| v.0.clone()).collect();
+    // A form may keep a second description of itself, with all the words on it.
+    let form = d.catalog().ok().and_then(|c| c.get(b"AcroForm").ok().cloned());
+    if let Some(Object::Reference(f)) = form
+        && let Ok(f) = d.get_dictionary_mut(f)
+    {
+        f.remove(b"XFA");
+    }
     if let Ok(c) = d.catalog_mut() {
         c.remove(b"Metadata");
         c.remove(b"PieceInfo");
+        if let Ok(Object::Dictionary(f)) = c.get_mut(b"AcroForm") {
+            f.remove(b"XFA");
+        }
     }
     for (k, o) in d.objects.iter_mut() {
         let Ok(x) = o.as_dict_mut() else { continue };
@@ -875,6 +893,13 @@ fn unshare(d: &mut Document, old: &HashSet<ObjectId>) -> Res<()> {
             for c in d.get_page_contents(id) {
                 if let Ok(Object::Stream(s)) = d.get_object(c) {
                     data.extend(s.get_plain_content().map_err(e)?);
+                    data.push(b'\n');
+                }
+            }
+            // A group without a list of its own draws from the list of the page.
+            for f in forms.iter().filter_map(|f| d.get_object(f.1.as_reference().ok()?).ok()?.as_stream().ok()) {
+                if !f.dict.has(b"Resources") && f.dict.get(b"Subtype").and_then(Object::as_name).is_ok_and(|n| n == b"Form") {
+                    data.extend(f.get_plain_content().unwrap_or_default());
                     data.push(b'\n');
                 }
             }

@@ -107,17 +107,34 @@ impl Tabs {
 
     /// Each PDF gets a tab. Pictures become one new PDF, and a Word file as well.
     pub fn open_all(&mut self, files: Vec<PathBuf>) {
-        let Some(first) = files.first() else { return };
-        if convert::is(first, convert::IMAGES) || convert::is(first, convert::WORD) {
+        let alone = files.len() == 1;
+        let (mut pdfs, mut pictures, mut words, mut other) = (vec![], vec![], vec![], 0);
+        for f in files {
+            if convert::is(&f, convert::IMAGES) {
+                pictures.push(f);
+            } else if convert::is(&f, convert::WORD) {
+                words.push(f);
+            } else if alone || convert::is(&f, &["pdf"]) {
+                // A single file of an unknown kind is tried as a PDF.
+                pdfs.push(f);
+            } else {
+                other += 1;
+            }
+        }
+        // All pictures together make one PDF, and each Word file one of its own.
+        let ctx = self.ctx.clone();
+        let made = (!pictures.is_empty()).then_some(pictures).into_iter().chain(words.into_iter().take(8).map(|w| vec![w]));
+        for group in made {
             let i = self.blank();
             self.tabs[i].fresh = true;
             self.show_tab(i);
-            let ctx = self.ctx.clone();
-            self.import(&ctx, files);
-            return;
+            self.import(&ctx, group);
+        }
+        if other > 0 {
+            self.msg = format!("{other} file{} of another kind {} left out.", if other == 1 { "" } else { "s" }, if other == 1 { "was" } else { "were" });
         }
         let mut to = None;
-        for (n, f) in files.into_iter().enumerate().filter(|(n, f)| *n == 0 || convert::is(f, &["pdf"])).take(100) {
+        for (n, f) in pdfs.into_iter().enumerate().take(100) {
             // The same file twice would let one tab overwrite the changes of the other.
             let i = match self.tabs.iter().position(|t| t.path().is_some_and(|p| same(p, &f))) {
                 Some(i) => i,
@@ -313,7 +330,11 @@ impl Tabs {
             if self.front == i { self.front = j; } else if self.front == j { self.front = i; }
         }
         if let Some(i) = close { self.ask_close(i); }
-        if let Some(i) = out && let Some(p) = self.tabs[i].path().cloned() {
+        // Text still being typed counts as a change that is not saved yet.
+        if let Some(i) = out { self.tabs[i].app.commit_text(); }
+        if let Some(i) = out.filter(|i| self.tabs[*i].app.dirty) {
+            self.tabs[i].app.msg = "Save it first.".into();
+        } else if let Some(i) = out && let Some(p) = self.tabs[i].path().cloned() {
             self.tabs[i].app.keep_place(0.0, true);
             self.window(Some(&p));
             let msg = std::mem::take(&mut self.msg);
@@ -456,7 +477,7 @@ pub mod call {
 
     /// Hand over the files, or become the window that others hand theirs to. Several may start at the same moment.
     pub fn answer(name: &str, files: &[PathBuf]) -> Result<Option<Ear>, ()> {
-        for _ in 0..60 {
+        for _ in 0..200 {
             let (tx, rx) = channel();
             let (n, f) = (name.to_string(), files.to_vec());
             std::thread::spawn(move || tx.send(hand_over(&n, &f)));

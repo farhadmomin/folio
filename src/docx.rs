@@ -575,16 +575,22 @@ fn running(raws: &mut [Raw], top: bool) -> Vec<Running> {
             lasts.pop();
             found.pop();
         }
-        for (_, counted) in &lasts {
-            if let Some((v, p, l, k)) = counted {
-                start = Some(*v);
-                mark(&mut raws[*p].segs, l, *k);
-            }
-        }
         if found.is_empty() {
             continue;
         }
         let first = found[0][0].0;
+        // The header is copied from that page. A line that is not on it stays in the text of its own pages.
+        let mut here = vec![];
+        for (f, (_, counted)) in found.iter().zip(&lasts) {
+            let line = f.iter().find(|x| x.0 == first);
+            here.push(line.is_some());
+            if let (Some(x), Some((v, _, _, k))) = (line, counted) {
+                start = Some(*v);
+                mark(&mut raws[first].segs, &x.1, *k);
+            }
+        }
+        let mut here = here.into_iter();
+        found.retain(|_| here.next().unwrap_or(true));
         let segs: Vec<Seg> = found.iter().filter_map(|f| f.iter().find(|x| x.0 == first)).flat_map(|x| x.1.iter().map(|i| raws[first].segs[*i].clone())).collect();
         let zone = segs.iter().fold([f32::MAX, f32::MIN], |z, s| [z[0].min(s.r[1]), z[1].max(s.r[3])]);
         let near = |r: &Box4| if top { mid(r)[1] < zone[1] + 10.0 } else { mid(r)[1] > zone[0] - 10.0 };
@@ -743,7 +749,7 @@ pub fn docx(mut raws: Vec<Raw>, book: Book) -> Vec<u8> {
                 w.y = edge[1];
             }
             w.fresh = true;
-            let top = w.y;
+            let (top, mut end) = (w.y, w.y);
             for (k, (v, side)) in parts.into_iter().zip(sides).enumerate() {
                 if k > 0 {
                     w.y = top;
@@ -751,7 +757,10 @@ pub fn docx(mut raws: Vec<Raw>, book: Book) -> Vec<u8> {
                     w.breaks = Some("column");
                 }
                 w.blocks(v, side, ph - low, std::mem::take(&mut floats));
+                end = end.max(w.y);
             }
+            // What follows starts below the longest column.
+            w.y = end;
             if w.breaks.is_some() {
                 w.gap(1.0);
             }
@@ -851,7 +860,7 @@ fn finish(mut w: Writer, tops: Vec<Running>, feet: Vec<Running>, edges: Vec<([f3
         ("word/_rels/document.xml.rels".to_string(), format!("{XML}<Relationships xmlns=\"{RELS}\">{}{}{}{rels}{links}</Relationships>", rel("styles"), rel("settings"), rel("numbering")).into_bytes()),
         ("word/document.xml".to_string(), format!("{XML}<w:document {space}><w:body>{body}</w:body></w:document>").into_bytes()),
         ("word/styles.xml".to_string(), format!("{XML}<w:styles xmlns:w=\"{MAIN}\"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"{main}\" w:hAnsi=\"{main}\" w:eastAsia=\"{main}\" w:cs=\"{main}\"/><w:sz w:val=\"{half}\"/><w:szCs w:val=\"{half}\"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:widowControl w:val=\"0\"/><w:spacing w:before=\"0\" w:after=\"0\"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:qFormat/></w:style></w:styles>").into_bytes()),
-        ("word/settings.xml".to_string(), format!("{XML}<w:settings xmlns:w=\"{MAIN}\">{}<w:defaultTabStop w:val=\"720\"/><w:compat><w:compatSetting w:name=\"compatibilityMode\" w:uri=\"http://schemas.microsoft.com/office/word\" w:val=\"15\"/></w:compat></w:settings>", if apart { "<w:evenAndOddHeaders/>" } else { "" }).into_bytes()),
+        ("word/settings.xml".to_string(), format!("{XML}<w:settings xmlns:w=\"{MAIN}\"><w:defaultTabStop w:val=\"720\"/>{}<w:compat><w:compatSetting w:name=\"compatibilityMode\" w:uri=\"http://schemas.microsoft.com/office/word\" w:val=\"15\"/></w:compat></w:settings>", if apart { "<w:evenAndOddHeaders/>" } else { "" }).into_bytes()),
         ("word/numbering.xml".to_string(), format!("{XML}<w:numbering xmlns:w=\"{MAIN}\">{lists}</w:numbering>").into_bytes()),
     ];
     all.extend(files);

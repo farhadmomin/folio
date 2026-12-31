@@ -34,16 +34,16 @@ impl Cert {
         String::from_utf16_lossy(&b[..(n as usize).saturating_sub(1).min(255)])
     }
 
-    /// Whether Windows knows who gave out this certificate. Nothing is asked over the internet.
-    fn trusted(&self, more: Option<&Store>) -> bool {
+    /// Whether Windows knows who gave out this certificate, and whether it has run out. Nothing is asked over the internet.
+    fn trusted(&self, more: Option<&Store>) -> (bool, bool) {
         unsafe {
             let para = CERT_CHAIN_PARA { cbSize: size_of::<CERT_CHAIN_PARA>() as u32, ..Default::default() };
             let mut chain = std::ptr::null_mut();
-            if CertGetCertificateChain(None, self.0, None, more.map(|s| s.0), &para, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, None, &mut chain).is_err() || chain.is_null() { return false; }
-            // A certificate that ran out after signing is fine.
-            let ok = (*chain).TrustStatus.dwErrorStatus & !1 == 0;
+            if CertGetCertificateChain(None, self.0, None, more.map(|s| s.0), &para, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, None, &mut chain).is_err() || chain.is_null() { return (false, false); }
+            // Running out is told apart: the day of signing is only what the signer says it was.
+            let status = (*chain).TrustStatus.dwErrorStatus;
             CertFreeCertificateChain(chain);
-            ok
+            (status & !1 == 0, status & 1 != 0)
         }
     }
 }
@@ -422,6 +422,8 @@ pub struct Signed {
     pub whole: bool,
     /// Windows knows who gave out the certificate.
     pub trusted: bool,
+    /// The certificate is not valid today.
+    pub expired: bool,
     pub name: String,
     pub issuer: String,
     pub when: String,
@@ -447,7 +449,7 @@ fn check(x: &Dictionary, d: &Document, bytes: &[u8]) -> Option<Signed> {
     let n: Vec<char> = when.trim_start_matches("D:").chars().collect();
     let part = |a: usize, b: usize| n.get(a..b).map(|c| c.iter().collect::<String>()).unwrap_or_default();
     let when = if n.len() >= 12 { format!("{}-{}-{} {}:{}", part(0, 4), part(4, 6), part(6, 8), part(8, 10), part(10, 12)) } else { String::new() };
-    let mut s = Signed { state: State::Broken, whole: false, trusted: false, name: text(b"Name"), issuer: String::new(), when, reason: text(b"Reason") };
+    let mut s = Signed { state: State::Broken, whole: false, trusted: false, expired: false, name: text(b"Name"), issuer: String::new(), when, reason: text(b"Reason") };
     let kind = get(b"SubFilter").and_then(|k| k.as_name().ok()).unwrap_or_default();
     if !matches!(kind, b"adbe.pkcs7.detached" | b"ETSI.CAdES.detached") {
         s.state = State::Other;
@@ -458,7 +460,8 @@ fn check(x: &Dictionary, d: &Document, bytes: &[u8]) -> Option<Signed> {
     // The only part left out has to be the signature, or anything could hide there.
     let hole = bytes.get(b..c).unwrap_or_default();
     let hex: Vec<u8> = hole.iter().copied().filter(|c| c.is_ascii_hexdigit()).collect();
-    let same = hole.first() == Some(&b'<') && hole.last() == Some(&b'>') && hex.len().div_ceil(2) == data.len() && hex.chunks(2).zip(data).all(|(h, d)| u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).is_ok_and(|v| if h.len() == 2 { v == *d } else { v << 4 == *d }));
+    let clean = hole.iter().skip(1).take(hole.len().saturating_sub(2)).all(|c| c.is_ascii_hexdigit() || c.is_ascii_whitespace());
+    let same = clean && hole.first() == Some(&b'<') && hole.last() == Some(&b'>') && hex.len().div_ceil(2) == data.len() && hex.chunks(2).zip(data).all(|(h, d)| u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).is_ok_and(|v| if h.len() == 2 { v == *d } else { v << 4 == *d }));
     if a != 0 || end > bytes.len() || !same { return Some(s); }
     s.whole = bytes[end..].iter().all(|b| b.is_ascii_whitespace());
     let msg = &data[..length(data)];
@@ -470,7 +473,8 @@ fn check(x: &Dictionary, d: &Document, bytes: &[u8]) -> Option<Signed> {
         if !who.is_null() {
             let who = Cert(who);
             let with = CryptGetMessageCertificates(CODING.0, None, 0, msg).ok().map(Store);
-            (s.name, s.issuer, s.trusted) = (who.name(false), who.name(true), who.trusted(with.as_ref()));
+            (s.trusted, s.expired) = who.trusted(with.as_ref());
+            (s.name, s.issuer) = (who.name(false), who.name(true));
         }
     }
     Some(s)
@@ -501,7 +505,8 @@ impl Signed {
             State::Good => {
                 // Between two signatures anything can be added, and only the later one covers it.
                 let what = if self.whole { "Unchanged since signing." } else { "What was signed is unchanged. The PDF was added to before the next signature, so check that this is what you expect." };
-                if self.trusted && !self.issuer.is_empty() { (if self.whole { green } else { orange }, format!("{what} Confirmed by {}.", self.issuer)) }
+                if self.trusted && self.expired && !self.issuer.is_empty() { (orange, format!("{what} Confirmed by {}, but the certificate is no longer valid today, and Folio cannot prove it was valid on the day of signing.", self.issuer)) }
+                else if self.trusted && !self.issuer.is_empty() { (if self.whole { green } else { orange }, format!("{what} Confirmed by {}.", self.issuer)) }
                 else { (orange, format!("{what} Windows does not know “{}”, so who signed is not confirmed.", self.issuer)) }
             }
         }

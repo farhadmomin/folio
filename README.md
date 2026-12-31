@@ -70,7 +70,14 @@ Tools are on the left, the ones used most are below the page, and pages and page
   return. Click the part of the switch in use, or the cross, to close the panel.
 - **Below the page:** the dock, with the tools used most. The choices of the tool in use, such as colors, are above it.
 - **Right:** page thumbnails and contents on top. Below are the page number, previous and next, turn page, fit and
-  zoom. Click the percentage for fixed sizes.
+  zoom. Click the percentage for fixed sizes. The thumbnails follow the page you are reading.
+- **Start page:** with no PDF open, the files read last are listed, if **Reopen where I left off** is on.
+- In a narrow window, only one of the tools panel and the list on the right is open at a time, so the page keeps
+  its room. Zooming, opening a panel and changing the size of the window keep your place in the document.
+- F11 fills the whole screen, and F11 again leaves it.
+
+**Organize > Delete page** takes the page out of the file for good, with its text, pictures and what was filled in
+on it. **Extract pages** does the same for the pages that are left out of the new file.
 
 **Turn page** (Ctrl+R) turns the page you are reading and leaves the file alone. Right-click it, or use the menu, for the
 other direction and for all pages. The turn is forgotten when the PDF is closed, and a page turns back when you type
@@ -148,7 +155,8 @@ changed since. Use a certificate from Windows, or a `.pfx` or `.p12` file, or le
   name. For contracts, get one from an authority, and check what the law where you live asks for.
 - Sign last and then save. Any later change makes the signature invalid, except another signature.
 - The panel also lists the signatures already in a PDF and checks them. Whether a certificate was withdrawn by its
-  authority is not checked, because that would need the internet.
+  authority is not checked, because that would need the internet. A certificate that is no longer valid today is
+  shown in orange: without a time stamp, nobody can prove it was valid on the day of signing.
 - The time comes from the clock of your computer. PDFs with a password cannot be signed.
 
 ## Editing text
@@ -161,6 +169,9 @@ deletes the line, and dragging a line moves it. Words you do not touch keep thei
   standard font and says so. Letters outside Western European that the PDF's font lacks are refused.
 - Every change is read back first. If anything else on the page would move, the change is refused.
 - Scans hold pictures of text, which cannot be changed this way.
+- Typed text, stamps, headers and form values use the fonts every PDF program has, which hold Western letters only.
+  Other letters are refused with a message, instead of being printed as question marks.
+- A PDF whose list of pages is damaged is shown, but changes to it are refused: they could land on the wrong page.
 
 ## Redaction
 
@@ -173,7 +184,8 @@ wait until the marks are removed or cleared, and the first save asks for a new n
 - The page is read and drawn again as a check. If a page cannot be cleaned safely, it becomes a picture with the
   marked areas black. Its other text stays searchable. Folio says which pages.
 - If the same text is still on a page, Folio names the page. It cannot recognize text inside pictures, and it does not
-  look into attached files.
+  look into attached files. It also says so if a covered picture is drawn somewhere else in the file, where it is
+  still whole.
 - The size of a black box still shows how long the text was.
 - Undo works until the PDF is closed. The original file and other copies are not changed.
 
@@ -204,13 +216,15 @@ then odd only or even only.
 - **Booklet:** two pages per side in folding order. Fold the stack in the middle, and staple it.
 - **Poster:** each page spread over several sheets, with an overlap and marks for cutting.
 - Copies, reverse order and quality. **Properties** opens the printer's own settings, such as the tray.
+- The printer, paper, sides and quality of the last print are offered again until Folio is closed.
 
 Printers that turn the paper themselves have a choice for printing on both sides. "Both sides by hand" is for printers that print one side at a time: it prints the fronts, waits while you
-turn the stack over, then prints the backs. Try it with 4 pages first to learn which way your stack goes.
+turn the stack over, then prints the backs. Try it with 4 pages first to learn which way your stack goes. If printing
+the backs fails or is cancelled, the same step is offered again.
 
 **OCR** uses the recognition built into Windows, so nothing leaves the PC. It adds invisible text over the
-scan, and follows pages that were scanned slightly crooked. Languages come from Windows settings. Text is
-stored in Western European characters only.
+scan, and follows pages that were scanned slightly crooked. Languages come from Windows settings, and text in any
+of them is stored as it was read: Russian, Greek, Polish, Japanese and so on.
 
 **Convert** to Word gives text you can go on writing in, set out like the PDF: paragraphs, columns, indents and
 spacing, bold, italic and underlined text, sizes, colors, bulleted lists, links, tables with merged cells, and
@@ -221,11 +235,17 @@ that count by themselves.
   next. If a font of the PDF is not installed, the most similar one is used, with letters made wider or narrower to fit.
 - Tables without lines are guessed from three or more rows with aligned columns, so check them: some may be missed or
   wrongly made.
-- Charts and drawings made of shapes become pictures, with their labels inside the picture. Lines between columns, the
-  boxes of form fields, and signs that the PDF gives no letter for are left out.
+- Charts and drawings made of shapes become pictures, with their labels inside the picture. A few words printed on a
+  photo stay in the picture as well. Lines between columns, the boxes of form fields, a word printed across the page
+  such as DRAFT, and signs that the PDF gives no letter for are left out.
+- Text written from right to left, such as Arabic and Hebrew, and text written top to bottom do not come out in the
+  right order. Pages larger than 22 inches are not scaled down.
 - For scans, run OCR first.
 
-Opening a picture or a Word file turns it into a new PDF; Word files need Microsoft Word installed.
+Opening a picture or a Word file turns it into a new PDF; Word files need Microsoft Word installed. Several pictures
+chosen together become one PDF, a TIFF scan gives all of its pages, and each Word file gets a tab of its own.
+Screenshots and drawings are stored exactly, and photos as JPEG. Opening a Word file can be cancelled; a Word file
+with a password has to lose the password in Word first.
 
 ## Install
 
@@ -244,12 +264,14 @@ unknown publisher.
 | Ctrl+N, Ctrl+Shift+O | New window, open in new windows |
 | Ctrl+P | Print |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
-| Ctrl+F, Enter | Find, next match |
+| Ctrl+F, Enter, F3, Shift+F3 | Find, next match, next and previous match |
 | Ctrl+R, Ctrl+Shift+R | Turn this page right or left while reading |
 | Ctrl+wheel, Ctrl+plus, Ctrl+minus, Ctrl+0 | Zoom, fit width |
 | Up, Down | Scroll |
 | Left, Right | Previous or next page. Scroll sideways when the page is wider than the window |
-| Page Up, Page Down, Home, End | Move between pages |
+| Page Up, Page Down, Space, Shift+Space | A window further. Turns the page when the whole page is in view |
+| Home, End | First and last page |
+| F11 | Full screen |
 | Ctrl+B | Add a bookmark here |
 | Alt+Left | Back, after a link or bookmark |
 | V, E, H, P, R, T, W, X | Select, edit text, highlight, pen, box, text, cover, redact |

@@ -25,13 +25,17 @@ pub fn key(p: &Path) -> String {
     full.to_string_lossy().to_lowercase()
 }
 
-fn read(dir: &Path) -> Vec<(String, Place)> {
+/// Each PDF by its path in small letters, with the place and the path as it is written on the disk.
+fn read(dir: &Path) -> Vec<(String, Place, String)> {
     let text = std::fs::read_to_string(dir.join("places.txt")).unwrap_or_default();
     text.lines()
         .filter_map(|l| {
             let mut v = l.split('\t');
             let (page, top, zoom) = (v.next()?.parse().ok()?, v.next()?.parse().ok()?, v.next()?.parse::<f32>().ok()?);
-            Some((v.next()?.to_string(), Place { page, top, zoom: (zoom > 0.0).then_some(zoom) }))
+            let k = v.next()?.to_string();
+            // Folio 0.4.1 and older did not keep the last part.
+            let real = v.next().unwrap_or(&k).to_string();
+            Some((k, Place { page, top, zoom: (zoom > 0.0).then_some(zoom) }, real))
         })
         .collect()
 }
@@ -55,10 +59,15 @@ pub fn keep(dir: &Path, p: &Path, at: Place) {
     let k = key(p);
     let mut all = read(dir);
     all.retain(|e| e.0 != k);
-    all.insert(0, (k, at));
+    all.insert(0, (k, at, std::path::absolute(p).unwrap_or_else(|_| p.to_owned()).to_string_lossy().into_owned()));
     all.truncate(MOST);
-    let text: String = all.iter().map(|(k, a)| format!("{}\t{:.1}\t{:.3}\t{k}\n", a.page, a.top, a.zoom.unwrap_or(0.0))).collect();
+    let text: String = all.iter().map(|(k, a, real)| format!("{}\t{:.1}\t{:.3}\t{k}\t{real}\n", a.page, a.top, a.zoom.unwrap_or(0.0))).collect();
     let _ = swap(dir, "places.txt", &text);
+}
+
+/// The PDFs read last that are still there, newest first.
+pub fn recent(dir: &Path, most: usize) -> Vec<PathBuf> {
+    read(dir).into_iter().map(|e| PathBuf::from(e.2)).filter(|p| p.is_file()).take(most).collect()
 }
 
 /// Remembering is on unless it was turned off.

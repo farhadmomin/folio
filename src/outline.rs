@@ -219,8 +219,18 @@ impl Folio {
     fn change_outline(&mut self, f: impl FnOnce(&mut Document, &[Item]) -> Res<Option<usize>>) {
         // The list on the screen has to be the one in the file.
         if self.nav_ver != self.ver { return; }
+        if self.nav.failed {
+            self.msg = "The bookmarks of this PDF could not be read, so they are left as they are.".into();
+            return;
+        }
         let (v, old, mut at) = (self.items(), self.ver, None);
-        self.arrange(|d| f(d, &v).map(|i| at = i));
+        self.arrange(|d| {
+            // Bookmarks that are not on the list would be cut off from the file.
+            if flat(d).len() != v.len() {
+                return Err("The bookmarks of this PDF could not all be read, so they are left as they are.".into());
+            }
+            f(d, &v).map(|i| at = i)
+        });
         if self.ver != old { (self.bookmark, self.refold) = (at, true); }
     }
 

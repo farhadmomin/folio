@@ -46,6 +46,10 @@ pub struct Nav {
     pub running: [bool; 2],
     /// Signatures made with a certificate.
     pub signed: Vec<crate::certify::Signed>,
+    /// How many pages a change to the file would find. It should be the number of pages shown.
+    pub pages: usize,
+    /// The file could not be read through, so the lists above are not to be relied on.
+    pub failed: bool,
 }
 
 pub fn on_screen(r: [f32; 4], tf: Affine) -> [f32; 4] {
@@ -175,6 +179,7 @@ pub fn read(bytes: &[u8]) -> Nav {
     let mut nav = Nav::default();
     let Ok(d) = Document::load_mem(bytes) else { return nav };
     let pages = crate::edit::pages(&d);
+    nav.pages = pages.len();
     nav.fields = crate::forms::read(&d);
     nav.notes = crate::notes::read(&d);
     nav.running = crate::running::any(&d, &pages);

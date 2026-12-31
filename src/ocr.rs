@@ -34,12 +34,14 @@ fn ready() {
 
 /// Installed recognition languages as (tag, name).
 pub fn languages() -> Vec<(String, String)> {
+    static LAST: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(vec![]);
     ready();
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    // While another tab is reading a scan, the window must not wait for it: the list from before is good enough.
+    let Ok(_one) = ONE.try_lock() else { return last.clone() };
     let Ok(list) = OcrEngine::AvailableRecognizerLanguages() else { return vec![] };
-    list.into_iter()
-        .filter_map(|l| Some((string(&l.LanguageTag().ok()?), string(&l.DisplayName().ok()?))))
-        .collect()
+    *last = list.into_iter().filter_map(|l| Some((string(&l.LanguageTag().ok()?), string(&l.DisplayName().ok()?)))).collect();
+    last.clone()
 }
 
 fn read(engine: &OcrEngine, w: usize, h: usize, rgba: &[u8], scale: f32) -> windows::core::Result<Vec<Word>> {
@@ -107,7 +109,7 @@ pub fn run(
         let has_text = skip && engine::text_of(p).iter().filter(|c| !c.s.trim().is_empty()).count() > 15;
         if !has_text {
             let (w, h) = p.render_dimensions();
-            let scale = (300.0f32 / 72.0).min((limit - 2.0) / w.max(h));
+            let scale = (300.0f32 / 72.0).min((limit - 2.0) / w.max(h)).min((60e6 / (w * h).max(1.0)).sqrt());
             let (pw, ph, px) = engine::raster(p, &cache, scale);
             let words = read(&engine, pw, ph, &px, scale).map_err(fail)?;
             if !words.is_empty() {

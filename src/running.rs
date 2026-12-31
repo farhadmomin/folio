@@ -168,8 +168,11 @@ pub fn remove(d: &mut Document, pages: &[usize], kind: Kind) -> Res<usize> {
         let mut res = dict(d, edit::inherited(d, id, b"Resources"));
         let mut forms = dict(d, res.get(b"XObject").ok().cloned());
         let names: Vec<Vec<u8>> = forms.iter().map(|x| x.0.clone()).filter(|k| k.starts_with(start.as_bytes())).collect();
+        // A drawing may also be named in content that stays, where an older one was replaced with nothing.
+        let rest: Vec<u8> = left.iter().filter_map(|c| d.get_object(*c).ok()?.as_stream().ok()?.get_plain_content().ok()).flatten().collect();
+        let drawn = |k: &[u8]| rest.windows(k.len() + 1).any(|w| w[0] == b'/' && &w[1..] == k);
         for k in names {
-            if whole {
+            if whole || drawn(&k) {
                 let nothing = *empty.get_or_insert_with(|| d.add_object(Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Form", "FolioMark" => "Empty", "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()] }, vec![])));
                 forms.set(k, nothing);
             } else {
@@ -394,6 +397,9 @@ impl Folio {
         v.dedup();
         latin(&h.text.concat())?;
         latin(&h.prefix)?;
+        if h.text.iter().any(|t| t.contains("{file}")) {
+            latin(&self.file())?;
+        }
         if h.text.iter().all(|t| t.trim().is_empty()) { return Err(String::new()); }
         Ok(v)
     }

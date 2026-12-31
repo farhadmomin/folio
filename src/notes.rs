@@ -270,6 +270,9 @@ impl Folio {
                 self.chosen = None;
                 return;
             }
+            // Only its hidden text could be changed, and the page would go on showing the old words.
+            self.msg = "This text box was made by another program, so Folio cannot change its words. Delete it and type the text again.".into();
+            return;
         }
         self.noting = Some(Noting { page: p, new: None, at, text: n.text, spot: [r[0], r[3] + 4.0], focus: true });
     }

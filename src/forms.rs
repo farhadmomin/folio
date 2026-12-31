@@ -60,7 +60,7 @@ fn form(d: &Document) -> Option<&Dictionary> {
 
 fn string(o: &Object) -> String {
     match o {
-        Object::Name(n) => String::from_utf8_lossy(n).into_owned(),
+        Object::Name(n) => name(n),
         Object::Stream(s) => String::from_utf8_lossy(&s.get_plain_content().unwrap_or_default()).into_owned(),
         Object::Array(a) => a.first().map(string).unwrap_or_default(),
         o => lopdf::decode_text_string(o).unwrap_or_default().trim_start_matches('\u{feff}').to_string(),
@@ -77,11 +77,20 @@ fn rect(d: &Document, x: &Dictionary) -> Option<[f32; 4]> {
     Some([a.min(c), b.min(e), a.max(c), b.max(e)])
 }
 
+/// A name of the PDF with one letter for each byte, so it can be written back exactly as it was.
+fn name(n: &[u8]) -> String {
+    n.iter().map(|b| *b as char).collect()
+}
+
+fn bytes(s: &str) -> Vec<u8> {
+    s.chars().map(|c| c as u32 as u8).collect()
+}
+
 /// The name a tick box uses for "ticked".
 fn on_state(d: &Document, x: &Dictionary) -> String {
     let n = own(d, x, b"AP").and_then(|a| own(d, a.as_dict().ok()?, b"N")).and_then(|n| n.as_dict().ok());
     let on = n.and_then(|n| n.iter().map(|k| k.0).find(|k| *k != b"Off"));
-    on.map_or("Yes".into(), |k| String::from_utf8_lossy(k).into_owned())
+    on.map_or("Yes".into(), |k| name(k))
 }
 
 /// Text size and color commands from the field's default appearance. Size 0 means "make it fit".
@@ -189,11 +198,13 @@ pub fn fill(d: &mut Document, id: ObjectId, value: &str) -> Res<()> {
         twins.extend(&same);
         boxes.extend(same);
     }
-    if let Some(c) = value.chars().find(|c| *c != '\n' && edit::ansi(*c).is_none()) {
+    // The value of a tick box is a name of the PDF, and no letter is drawn for it.
+    let button = matches!(f.kind, Kind::Check(_) | Kind::Radio(_));
+    if let Some(c) = value.chars().find(|c| !button && *c != '\n' && edit::ansi(*c).is_none()) {
         return Err(format!("Folio cannot write “{c}” in a form yet, only Western European letters."));
     }
     let stored = match &f.kind {
-        Kind::Check(_) | Kind::Radio(_) => Object::Name(value.as_bytes().to_vec()),
+        Kind::Check(_) | Kind::Radio(_) => Object::Name(bytes(value)),
         _ => lopdf::text_string(&value.replace('\n', "\r")),
     };
     for b in &boxes {
@@ -201,14 +212,14 @@ pub fn fill(d: &mut Document, id: ObjectId, value: &str) -> Res<()> {
             Kind::Check(_) | Kind::Radio(_) => {
                 let x = d.get_dictionary(*b).map_err(|e| e.to_string())?;
                 let on = on_state(d, x);
-                let bare = own(d, x, b"AP").and_then(|a| own(d, a.as_dict().ok()?, b"N")).and_then(|n| own(d, n.as_dict().ok()?, on.as_bytes())).is_none_or(|n| n.as_stream().is_err());
+                let bare = own(d, x, b"AP").and_then(|a| own(d, a.as_dict().ok()?, b"N")).and_then(|n| own(d, n.as_dict().ok()?, &bytes(&on))).is_none_or(|n| n.as_stream().is_err());
                 if bare {
                     let round = matches!(f.kind, Kind::Radio(_));
                     let (a, z) = (draw(d, *b, &tick(d, *b, round))?, draw(d, *b, "")?);
-                    d.get_dictionary_mut(*b).map_err(|e| e.to_string())?.set("AP", dictionary! { "N" => dictionary! { on.as_str() => a, "Off" => z } });
+                    d.get_dictionary_mut(*b).map_err(|e| e.to_string())?.set("AP", dictionary! { "N" => Dictionary::from_iter([(bytes(&on), Object::from(a)), (b"Off".to_vec(), z.into())]) });
                 }
                 let state = if on == value { value } else { "Off" };
-                d.get_dictionary_mut(*b).map_err(|e| e.to_string())?.set("AS", Object::Name(state.as_bytes().to_vec()));
+                d.get_dictionary_mut(*b).map_err(|e| e.to_string())?.set("AS", Object::Name(bytes(state)));
             }
             _ => {
                 let c = written(d, *b, &f, value);

@@ -21,6 +21,8 @@ pub struct Line {
     pub color: [u8; 3],
     /// For each character of `text`, its letter on the page. Spaces that are only a gap have none.
     letters: Vec<Option<usize>>,
+    /// Spaces on the page after the last letter. They go when the end of the line is written again.
+    tail: Vec<usize>,
 }
 
 pub struct Change<'a> {
@@ -169,7 +171,9 @@ fn font(d: &Document, o: &Object) -> Font {
 
 impl Font {
     fn width(&self, code: u32, s: &str) -> f64 {
-        self.widths.get(&code).copied().or(self.other).unwrap_or_else(|| engine::width(s) * 1000.0)
+        // Courier is not in the file, and all its letters are equally wide.
+        let fixed = (!self.embedded && self.name.starts_with("Courier")).then_some(600.0 * s.chars().count().max(1) as f64);
+        self.widths.get(&code).copied().or(self.other).or(fixed).unwrap_or_else(|| engine::width(s) * 1000.0)
     }
 
     /// The code of a character this file has not used yet, if the font surely has it.
@@ -622,7 +626,7 @@ impl Sheet {
                     l.letters.extend(s.chars().map(|_| Some(i)));
                     l.r = [l.r[0].min(r[0]), l.r[1].min(r[1]), l.r[2].max(r[2]), l.r[3].max(r[3])];
                 }
-                _ => out.push(Line { text: s.into(), r, size: size as f32, color: g.color, letters: s.chars().map(|_| Some(i)).collect() }),
+                _ => out.push(Line { text: s.into(), r, size: size as f32, color: g.color, letters: s.chars().map(|_| Some(i)).collect(), tail: vec![] }),
             }
             last = Some(i);
         }
@@ -654,7 +658,7 @@ impl Sheet {
         for l in &mut out {
             let n = l.text.trim_end().chars().count();
             l.text = l.text.trim_end().into();
-            l.letters.truncate(n);
+            l.tail = l.letters.split_off(n).into_iter().flatten().collect();
         }
         out
     }
@@ -676,7 +680,7 @@ pub fn change(bytes: &Arc<Vec<u8>>, page: usize, to_screen: Affine, line: &Line,
     while keep > 0 && (keep >= old.len() || line.letters[keep].is_none() || line.letters[keep] == line.letters[keep - 1]) {
         keep -= 1;
     }
-    let gone: HashSet<usize> = line.letters[keep..].iter().flatten().copied().collect();
+    let gone: HashSet<usize> = line.letters[keep..].iter().flatten().chain(&line.tail).copied().collect();
     let first = line.letters[keep..].iter().flatten().next().copied().ok_or("Nothing to change")?;
     let g = &sheet.glyphs[first];
     // New letters look like the one before them.
@@ -704,6 +708,12 @@ pub fn change(bytes: &Arc<Vec<u8>>, page: usize, to_screen: Affine, line: &Line,
     if restyled {
         for (o, l) in own.iter_mut().zip(&line.letters).zip(old.iter().zip(&new)).take_while(|x| x.1.0 == x.1.1).map(|x| x.0) {
             *o = *l;
+        }
+    }
+    // A letter that is only written again because one follows it keeps its look too.
+    if !restyled {
+        for (i, o) in own.iter_mut().enumerate().take_while(|(i, _)| old.get(keep + i) == text.get(*i)) {
+            *o = line.letters[keep + i];
         }
     }
     let same = own.iter().filter(|o| o.is_some()).count();

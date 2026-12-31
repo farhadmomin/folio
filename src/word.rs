@@ -143,6 +143,20 @@ fn turned(r: Box4, turn: u8, [w, h]: [f32; 2]) -> Box4 {
 pub fn read<'a>(p: &'a Page<'a>, cache: &RenderCache<'a>, told: &Told, links: &[(Box4, String)], book: &mut Book) -> Raw {
     let (w, h) = p.render_dimensions();
     let mut found = engine::scan(p, told);
+    // A word printed across the page, such as DRAFT, is no part of the text. A page that is all askew is.
+    let askew: Vec<bool> = found.text.iter().map(|c| found.looks[c.look].askew && c.s != "\n").collect();
+    let letters = found.text.iter().filter(|c| !c.s.trim().is_empty()).count();
+    let across = found.text.iter().zip(&askew).filter(|(c, a)| **a && !c.s.trim().is_empty()).count();
+    if across > 0 && across * 2 < letters {
+        let mut keep = askew.iter().map(|a| !a);
+        found.text.retain(|_| keep.next().unwrap());
+    }
+    for c in found.text.iter_mut().filter(|c| c.s != "\n") {
+        // A tab or another unseen sign inside a line is a space, and the sign that stands for the page number is taken.
+        if c.s.chars().any(|x| x.is_control() || x == crate::layout::PAGE) {
+            c.s = c.s.chars().map(|x| if x.is_control() { ' ' } else if x == crate::layout::PAGE { '□' } else { x }).collect();
+        }
+    }
     let count = |turn: u8| found.text.iter().filter(|c| !c.s.trim().is_empty() && found.looks[c.look].turn == turn).count();
     let turn = (0..4).rev().max_by_key(|t| count(*t)).unwrap_or(0);
     let whole = [w, h];
@@ -183,9 +197,11 @@ pub fn read<'a>(p: &'a Page<'a>, cache: &RenderCache<'a>, told: &Told, links: &[
     // Labels are part of the drawing now. Long texts stay in the document too.
     let mut hidden = vec![false; found.text.len()];
     for (k, p) in &pictures {
-        if *k >= near || drawn.iter().any(|d| touch(d, &p.r, 0.0)) {
+        // A few words on a photo are in its picture already, and must not be there twice.
+        let most = if *k >= near || drawn.iter().any(|d| touch(d, &p.r, 0.0)) { 600 } else { 150 };
+        {
             let within: Vec<&Run> = labels.iter().filter(|l| holds(&p.r, &l.r)).collect();
-            if within.iter().map(|l| l.n).sum::<usize>() <= 600 {
+            if within.iter().map(|l| l.n).sum::<usize>() <= most {
                 within.iter().for_each(|l| hidden[l.from..l.to].fill(true));
             }
         }
@@ -203,7 +219,8 @@ pub fn read<'a>(p: &'a Page<'a>, cache: &RenderCache<'a>, told: &Told, links: &[
     // Lines under or through letters, other lines across the page, and links.
     let mut under = vec![0u8; found.text.len()];
     let mut rules: Vec<(Box4, [u8; 3])> = vec![];
-    for (r, ink) in found.rules.iter().zip(&found.inks) {
+    let few = if found.rules.len() > 6000 { 0 } else { usize::MAX };
+    for (r, ink) in found.rules.iter().zip(&found.inks).take(few) {
         // The sides of a box are no lines of their own.
         let side = |s: &Shape4| s.boxy && s.r[3] - s.r[1] > 6.0 && (s.r[0] - r[0]).abs() < 1.0 && (s.r[2] - r[2]).abs() < 1.0 && ((s.r[1] - r[1]).abs() < 1.0 || (s.r[3] - r[3]).abs() < 1.0);
         if r[2] - r[0] < 4.0 || r[3] - r[1] > 3.0 || found.shapes.iter().any(side) || grids.iter().any(|g| inside(mid(r), &grown(&g.all(), 2.0))) || pictures.iter().any(|(_, p)| holds(&p.r, r)) {
@@ -406,7 +423,8 @@ fn drawings(shapes: &[Shape4], text: &[Run], grids: &[Grid], [w, h]: [f32; 2]) -
         }
         groups.push(g);
         if groups.len() > 3000 {
-            return vec![];
+            // A map or a technical drawing: all of it is one picture.
+            return vec![shapes.iter().fold(shapes[0].r, |a, s| join(&a, &s.r))];
         }
     }
     // Drawings do not run across lines of ordinary text.

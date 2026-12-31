@@ -174,6 +174,9 @@ struct Folio {
     remember: bool,
     /// The place last written down, and when.
     kept: Option<store::Place>,
+    /// The PDFs read last, for the start page. Read when it is first shown.
+    recent: Option<Vec<PathBuf>>,
+    recent_rx: Option<Receiver<Vec<PathBuf>>>,
     kept_at: f64,
     update: Option<update::State>,
     update_rx: Option<Receiver<update::State>>,
@@ -227,6 +230,14 @@ struct Folio {
     find: String,
     hits: Vec<(usize, usize, usize)>,
     hit: usize,
+    /// The search is new, so the first match is shown as soon as it is known.
+    fresh: bool,
+    /// The find box is to take the keyboard.
+    find_focus: bool,
+    /// Whether the tools and the list beside the page were open in the last frame.
+    sides: [bool; 2],
+    /// The page the list of small pictures was last moved to.
+    thumb_at: Option<usize>,
     msg: String,
     /// The message on screen, and since when.
     said: (String, f64),
@@ -280,6 +291,8 @@ impl Folio {
             title: "Folio".into(),
             remember: store::remembers(&store::folder()),
             kept: None,
+            recent: None,
+            recent_rx: None,
             kept_at: 0.0,
             update: None,
             update_rx: None,
@@ -319,6 +332,10 @@ impl Folio {
             find_open: false,
             find: String::new(),
             hits: vec![],
+            fresh: false,
+            find_focus: false,
+            sides: [false; 2],
+            thumb_at: None,
             hit: 0,
             msg: String::new(),
             said: Default::default(),
@@ -361,7 +378,9 @@ impl Folio {
             self.ctx.request_repaint_after(std::time::Duration::from_secs(2));
             return;
         }
-        store::keep(&store::folder(), &p, at);
+        // Another window may have turned remembering off.
+        self.remember = store::remembers(&store::folder());
+        if self.remember { store::keep(&store::folder(), &p, at); }
         (self.kept, self.kept_at) = (Some(at), now);
     }
 
@@ -451,7 +470,7 @@ impl Folio {
                 let (tx, rx) = channel();
                 let (ver, bytes, ctx) = (self.ver, b.clone(), self.ctx.clone());
                 std::thread::spawn(move || {
-                    let nav = std::panic::catch_unwind(|| links::read(&bytes)).unwrap_or_default();
+                    let nav = std::panic::catch_unwind(|| links::read(&bytes)).unwrap_or_else(|_| links::Nav { failed: true, ..Default::default() });
                     let _ = tx.send((ver, nav));
                     ctx.request_repaint();
                 });
@@ -466,11 +485,16 @@ impl Folio {
                 self.editable.clear();
                 self.drag.clear();
                 self.hits.clear();
+                self.fresh = false;
                 let mut g = self.queue.0.lock().unwrap();
                 (g.ver, g.bytes) = (self.ver, Some(b));
                 g.jobs.clear();
                 drop(g);
                 self.queue.1.notify_all();
+                // The words being searched for are looked up again in the whole document.
+                if self.find_open && !self.find.is_empty() {
+                    for p in 0..self.pages.len() { self.request(p, Kind::Text, 1.0); }
+                }
                 self.cur = self.cur.min(self.pages.len() - 1);
                 true
             }
@@ -502,8 +526,21 @@ impl Folio {
 
     fn change(&mut self, f: impl FnOnce(&mut lopdf::Document) -> edit::Res<()>) {
         let Some(old) = self.bytes.clone() else { return };
-        let new = edit::load(&old).and_then(|mut d| f(&mut d).and_then(|_| edit::save(&mut d)));
+        let shown = self.pages.len();
+        let new = edit::load(&old).and_then(|mut d| {
+            if edit::pages(&d).len() != shown {
+                return Err(DAMAGED.into());
+            }
+            f(&mut d).and_then(|_| edit::save(&mut d))
+        });
         self.accept(old, new);
+    }
+
+    /// A change must reach the page it was made on, which a damaged list of pages does not promise.
+    fn sound(&mut self) -> bool {
+        let odd = self.nav_ver == self.ver && self.nav.pages != 0 && self.nav.pages != self.pages.len();
+        if odd { self.msg = DAMAGED.into(); }
+        !odd
     }
 
     /// Marked areas still hold their content, so the file must not leave Folio like this.
@@ -515,7 +552,7 @@ impl Folio {
 
     fn redact(&mut self) {
         let Some(b) = self.bytes.clone().filter(|_| !self.marks.is_empty() && self.redacting.is_none()) else { return };
-        if !self.may(Permissions::MODIFIABLE, "changes") { return; }
+        if !self.may(Permissions::MODIFIABLE, "changes") || !self.sound() { return; }
         let (tx, rx) = channel();
         let (ver, marks, ctx) = (self.ver, self.marks.clone(), self.ctx.clone());
         std::thread::spawn(move || {
@@ -547,6 +584,7 @@ impl Folio {
         if !rep.again.is_empty() { self.msg += &format!(" The same text is still on {}.", list(&rep.again)); }
         if !rep.pictures.is_empty() { self.msg += &format!(" Turned into a picture: {}.", list(&rep.pictures)); }
         if rep.notes > 0 { self.msg += &format!(" Notes, links or fields removed: {}.", rep.notes); }
+        if rep.shared { self.msg += " A covered picture is also drawn elsewhere in the file, where it is whole."; }
         if rep.attachments { self.msg += " Attached files were not checked."; }
     }
 
@@ -557,7 +595,8 @@ impl Folio {
                 let signed = self.lock.is_none() && self.nav.signed.iter().any(|s| s.state == certify::State::Good);
                 if self.show(Arc::new(b)) {
                     self.undo.push(old);
-                    if self.undo.len() > 30 {
+                    // Each step is a whole copy of the file, so a large file keeps fewer of them.
+                    while self.undo.len() > 30 || (self.undo.len() > 3 && self.undo.iter().map(|b| b.len()).sum::<usize>() > 600 << 20) {
                         self.undo.remove(0);
                     }
                     self.redo.clear();
@@ -589,6 +628,10 @@ impl Folio {
             (Some(p), _) if self.redacted => {
                 let n = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 dialog().set_file_name(format!("{n}-redacted.pdf")).save_file()
+            }
+            (Some(p), _) => {
+                let d = dialog().set_file_name(p.file_name().unwrap_or_default().to_string_lossy());
+                p.parent().map_or(d.clone(), |f| d.set_directory(f)).save_file()
             }
             _ => dialog().set_file_name("document.pdf").save_file(),
         };
@@ -669,39 +712,60 @@ impl Folio {
                 }
                 Data::Text(t) => {
                     self.text.insert(o.job.page, t);
-                    self.search();
+                    self.found(o.job.page);
                 }
                 Data::Failed => self.msg = format!("Page {} could not be drawn.", o.job.page + 1),
             }
         }
     }
 
+    /// Where the words being searched for are on one page.
+    fn hits_on(&self, p: usize, q: &[char]) -> Vec<(usize, usize, usize)> {
+        let Some(t) = self.text.get(&p).filter(|_| !q.is_empty()) else { return vec![] };
+        let hay: Vec<(char, usize)> = t
+            .iter()
+            .enumerate()
+            .flat_map(|(i, c)| c.s.to_lowercase().chars().map(move |c| (if c == '\n' { ' ' } else { c }, i)).collect::<Vec<_>>())
+            .collect();
+        hay.windows(q.len()).filter(|w| w.iter().zip(q).all(|(a, b)| a.0 == *b)).map(|w| (p, w[0].1, w[q.len() - 1].1)).collect()
+    }
+
     fn search(&mut self) {
-        self.hits.clear();
         let q: Vec<char> = self.find.to_lowercase().chars().collect();
-        if q.is_empty() {
+        self.hits = (0..self.pages.len()).flat_map(|p| self.hits_on(p, &q)).collect();
+        self.hit = self.hit.min(self.hits.len().saturating_sub(1));
+    }
+
+    /// The text of a page has arrived: search it too, and stay at the match that was shown.
+    fn found(&mut self, p: usize) {
+        if self.find.is_empty() {
             return;
         }
-        for p in 0..self.pages.len() {
-            let Some(t) = self.text.get(&p) else { continue };
-            let hay: Vec<(char, usize)> = t
-                .iter()
-                .enumerate()
-                .flat_map(|(i, c)| c.s.to_lowercase().chars().map(move |c| (if c == '\n' { ' ' } else { c }, i)).collect::<Vec<_>>())
-                .collect();
-            for w in hay.windows(q.len()) {
-                if w.iter().zip(&q).all(|(a, b)| a.0 == *b) {
-                    self.hits.push((p, w[0].1, w[q.len() - 1].1));
-                }
+        let q: Vec<char> = self.find.to_lowercase().chars().collect();
+        let shown = self.hits.get(self.hit).copied();
+        self.hits.retain(|h| h.0 != p);
+        let at = self.hits.partition_point(|h| h.0 < p);
+        self.hits.splice(at..at, self.hits_on(p, &q));
+        if self.fresh && self.find_open {
+            // Nobody has stepped through the matches yet, so the first one is the one to show.
+            let first = self.hits.first().copied();
+            if first.is_some() && (first != shown || self.hit != 0) {
+                self.hit = 0;
+                self.jump(0);
             }
+        } else {
+            self.hit = shown.and_then(|s| self.hits.iter().position(|h| *h == s)).unwrap_or(self.hit).min(self.hits.len().saturating_sub(1));
         }
-        self.hit = self.hit.min(self.hits.len().saturating_sub(1));
     }
 
     fn jump(&mut self, by: isize) {
         if !self.hits.is_empty() {
             self.hit = (self.hit as isize + by).rem_euclid(self.hits.len() as isize) as usize;
-            self.goto = Some(self.hits[self.hit].0);
+            let (p, a, _) = self.hits[self.hit];
+            // A match far down a large page comes into view, too.
+            let y = self.text.get(&p).and_then(|t| t.get(a)).map_or(0.0, |c| c.r[1]);
+            let whole = self.turns.get(p).is_some_and(|t| *t != 0) || self.size(p)[1] <= self.view;
+            (self.goto, self.goto_y) = (Some(p), if whole { 0.0 } else { (y - self.view / 3.0).max(0.0) });
         }
     }
 
@@ -740,7 +804,8 @@ impl Folio {
     fn lines(&self, p: usize, a: usize, b: usize) -> Vec<[f32; 4]> {
         let mut out: Vec<[f32; 4]> = vec![];
         let Some(t) = self.text.get(&p) else { return out };
-        for c in &t[a.min(b)..=a.max(b).min(t.len().saturating_sub(1))] {
+        // The letters may be those of another page, or of the page before a change.
+        for c in t.get(a.min(b)..=a.max(b).min(t.len().saturating_sub(1))).unwrap_or_default() {
             match out.last_mut() {
                 Some(l) if (l[1] - c.r[1]).abs() < (l[3] - l[1]) * 0.5 && c.r[0] >= l[0] => {
                     l[2] = l[2].max(c.r[2]);
@@ -819,7 +884,7 @@ impl Folio {
     }
 
     fn change_line(&mut self, e: Editing, shift: [f32; 2]) {
-        if !self.may(Permissions::MODIFIABLE, "changes") { return; }
+        if !self.may(Permissions::MODIFIABLE, "changes") || !self.sound() { return; }
         let Some(old) = self.bytes.clone() else { return };
         if e.text.trim_end() == e.line.text && e.size == e.line.size && e.color == e.line.color && shift == [0.0; 2] { return; }
         let tf = self.pages[e.page].1;
@@ -841,6 +906,11 @@ impl Folio {
         }
         self.commit_note();
         if let Some((p, at, s)) = self.typing.take() {
+            if let Err(e) = edit::latin(&s) {
+                // The text stays in its box, where it can be put right.
+                (self.typing, self.msg) = (Some((p, at, s)), e);
+                return;
+            }
             let old = self.retyping.take();
             let (tf, c) = (self.pages[p].1, COLORS[self.colors[1]].map(|v| v as f32 / 255.0));
             let empty = s.trim().is_empty();
@@ -884,10 +954,18 @@ impl Folio {
         if self.bytes.is_none() { return; }
         if hit(c, Key::P) { self.ask_print(); }
         if hit(c, Key::B) { self.new_bookmark(); }
-        if hit(c, Key::F) { self.find_open = true; }
+        if hit(c, Key::F) { (self.find_open, self.find_focus) = (true, true); }
+        if self.find_open && !self.find.is_empty() {
+            if hit(Modifiers::SHIFT, Key::F3) { self.fresh = false; self.jump(-1); }
+            if hit(Modifiers::NONE, Key::F3) { self.fresh = false; self.jump(1); }
+        }
         if hit(c, Key::Plus) || hit(c, Key::Equals) { self.set_zoom(self.zoom * 1.2); }
         if hit(c, Key::Minus) { self.set_zoom(self.zoom / 1.2); }
         if hit(c, Key::Num0) { self.fit_to(false); }
+        if hit(Modifiers::NONE, Key::F11) {
+            let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+        }
         if hit(cs, Key::R) { self.turn_view(false, 3); }
         if hit(c, Key::R) { self.turn_view(false, 1); }
         if hit(Modifiers::NONE, Key::Escape) {
@@ -910,8 +988,13 @@ impl Folio {
             if let Some(s) = self.copied() && self.may(Permissions::COPYABLE, "copying") { ctx.copy_text(s); }
         }
         let last = self.pages.len().saturating_sub(1);
-        if hit(Modifiers::NONE, Key::PageDown) { self.goto = Some((self.cur + 1).min(last)); }
-        if hit(Modifiers::NONE, Key::PageUp) { self.goto = Some(self.cur.saturating_sub(1)); }
+        // A page that fits the window is turned. A larger one moves by nearly a window, so nothing is skipped.
+        let fits = self.size(self.cur)[1] * self.zoom + 28.0 <= self.view * self.zoom;
+        // Shift and the space bar is asked for first, as the space bar alone would take it too.
+        let up = hit(Modifiers::NONE, Key::PageUp) || hit(Modifiers::SHIFT, Key::Space);
+        let down = hit(Modifiers::NONE, Key::PageDown) || hit(Modifiers::NONE, Key::Space);
+        if down { if fits { self.goto = Some((self.cur + 1).min(last)) } else { self.push.y += self.view * self.zoom * 0.9 } }
+        if up { if fits { self.goto = Some(self.cur.saturating_sub(1)) } else { self.push.y -= self.view * self.zoom * 0.9 } }
         for (k, by) in [(Key::ArrowDown, vec2(0.0, 1.0)), (Key::ArrowUp, vec2(0.0, -1.0)), (Key::ArrowRight, vec2(1.0, 0.0)), (Key::ArrowLeft, vec2(-1.0, 0.0))] {
             if hit(Modifiers::NONE, k) { self.push += by * 70.0; }
         }
@@ -925,7 +1008,8 @@ impl Folio {
     fn set_zoom(&mut self, z: f32) {
         self.zoom = z.clamp(0.2, 5.0);
         self.fit = false;
-        self.goto = Some(self.cur);
+        // What was at the top of the window stays there.
+        (self.goto, self.goto_y) = (Some(self.cur), self.top.max(0.0));
     }
 
     /// A page's size as it is shown, in page points.
@@ -956,14 +1040,40 @@ impl Folio {
         }
     }
 
+    /// Pictures that were asked for and are not on the screen any more need not be drawn.
+    fn forget_jobs(&mut self, kind: Kind, seen: &[usize]) {
+        let mut dropped = vec![];
+        let mut g = self.queue.0.lock().unwrap();
+        g.jobs.retain(|j| {
+            let keep = j.kind != kind || seen.contains(&j.page);
+            if !keep { dropped.push(j.page); }
+            keep
+        });
+        drop(g);
+        for p in dropped { self.pending.remove(&(p, kind)); }
+    }
+
     fn thumbs(&mut self, ui: &mut egui::Ui) {
+        // A dialog may show one of these pictures too.
+        let free = self.dialog.is_none();
+        let mut seen = vec![];
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.add_space(4.0);
+            let clip = ui.clip_rect();
             for p in 0..self.pages.len() {
                 let [w, h] = self.size(p);
                 let s = (104.0 / w).min(150.0 / h);
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h * s + 24.0), Sense::click());
-                if !ui.is_rect_visible(r) { continue; }
+                // The list follows the page that is being read.
+                if p == self.cur && self.thumb_at != Some(p) {
+                    self.thumb_at = Some(p);
+                    if !clip.contains_rect(r) { ui.scroll_to_rect(r, Some(egui::Align::Center)); }
+                }
+                if !ui.is_rect_visible(r) {
+                    if free && (r.bottom() < clip.top() - 4000.0 || r.top() > clip.bottom() + 4000.0) { self.tex.remove(&(p, Kind::Thumb)); }
+                    continue;
+                }
+                seen.push(p);
                 let img = Rect::from_min_size(pos2(r.center().x - w * s / 2.0, r.top()), vec2(w, h) * s);
                 ui.painter().rect_filled(img, 2.0, if self.night { Color32::from_gray(30) } else { Color32::WHITE });
                 if let Some(t) = self.texture(p, Kind::Thumb, s * 1.5) { self.spot(p, img.min, s).picture(ui, t); }
@@ -972,6 +1082,7 @@ impl Folio {
                 if resp.clicked() { self.goto = Some(p); }
             }
         });
+        if free { self.forget_jobs(Kind::Thumb, &seen); }
     }
 
     /// The bookmarks of the document as a list that folds.
@@ -1028,7 +1139,12 @@ impl Folio {
         if self.fit {
             // A whole page stands clear of the dock.
             let z = (avail.x - 36.0) / maxw;
-            self.zoom = if self.whole { z.min((avail.y - 70.0) / maxh) } else { z }.clamp(0.2, 2.5);
+            let z = if self.whole { z.min((avail.y - 70.0) / maxh) } else { z }.clamp(0.2, 2.5);
+            // A panel opened or the window changed: stay at the same place in the document.
+            if (z - self.zoom).abs() > 0.001 && self.goto.is_none() && !self.whole {
+                (self.goto, self.goto_y) = (Some(self.cur), self.top.max(0.0));
+            }
+            self.zoom = z;
         }
         let dz = ui.input(|i| i.zoom_delta());
         if dz != 1.0 { self.set_zoom(self.zoom * dz); }
@@ -1049,6 +1165,7 @@ impl Folio {
             let clip = ui.clip_rect();
             let mut y = area.top() + gap;
             let mut best = (f32::MAX, 0);
+            let mut seen = vec![];
             for p in 0..self.pages.len() {
                 let size = Vec2::from(sizes[p]) * z;
                 let r = Rect::from_min_size(pos2(area.center().x - size.x / 2.0, y), size);
@@ -1066,8 +1183,10 @@ impl Folio {
                     continue;
                 }
                 icons::note(ui, &format!("page {}", p + 1), r);
+                seen.push(p);
                 self.page(ui, p, self.spot(p, r.min, z), ppp);
             }
+            self.forget_jobs(Kind::Page, &seen);
             self.cur = best.1;
         });
     }
@@ -1208,11 +1327,11 @@ impl Folio {
             let q = norm(d[0], d[d.len() - 1]);
             match self.tool {
                 Tool::Highlight => {
-                    let ls = self.sel.map(|s| self.lines(p, s.1, s.2)).unwrap_or_default();
+                    let ls = self.sel.filter(|s| s.0 == p).map(|s| self.lines(p, s.1, s.2)).unwrap_or_default();
                     self.apply(p, Mark::Highlight(if ls.is_empty() { vec![q] } else { ls }));
                 }
                 Tool::Underline | Tool::Strike => {
-                    let ls = self.sel.map(|s| self.lines(p, s.1, s.2)).unwrap_or_default();
+                    let ls = self.sel.filter(|s| s.0 == p).map(|s| self.lines(p, s.1, s.2)).unwrap_or_default();
                     if ls.is_empty() { self.msg = "There is no text here to mark. For scans, run OCR first.".into(); }
                     else { self.apply(p, if self.tool == Tool::Underline { Mark::Underline(ls) } else { Mark::Strike(ls) }); }
                 }
@@ -1316,12 +1435,21 @@ impl Drop for Folio {
     }
 }
 
+const DAMAGED: &str = "The list of pages in this PDF is damaged, so Folio cannot change it safely. Printing it to a new PDF gives a sound copy.";
+
 impl Folio {
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.receive(&ctx);
         self.keys(&ctx);
         if let Some(p) = ctx.input(|i| (!i.raw.dropped_files.is_empty()).then(|| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>())) { self.request_open(p); }
+        // In a narrow window the page keeps some room: of the tools and the list, the one opened last stays.
+        let taken = 42.0 + 226.0 + if self.contents { 260.0 } else { 140.0 };
+        if !self.pages.is_empty() && self.panel_open && self.sidebar && ui.available_width() < taken + 300.0 {
+            if self.sidebar && !self.sides[1] { self.panel_open = false } else { self.sidebar = false }
+        }
+        self.sides = [self.panel_open, self.sidebar];
+        if !self.sidebar || self.contents { self.thumb_at = None; }
         let bar = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(8, 0));
         egui::Panel::top("bar").exact_size(46.0).frame(bar).show(ui, |ui| self.toolbar(ui));
         if self.find_open && !self.pages.is_empty() {
@@ -1393,9 +1521,12 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default().with_icon(icon).with_inner_size([1180.0, 820.0]).with_min_inner_size([760.0, 420.0]).with_drag_and_drop(true),
         ..Default::default()
     };
+    // Other PDFs opened in the same moment are taken at once, before the window is there to show them.
+    let window: Arc<std::sync::OnceLock<egui::Context>> = Default::default();
+    let known = window.clone();
+    let calls = ear.map(|e| e.listen(move || if let Some(c) = known.get() { c.request_repaint() }));
     eframe::run_native("Folio", opt, Box::new(move |cc| {
-        let ctx = cc.egui_ctx.clone();
-        let calls = ear.map(|e| e.listen(move || ctx.request_repaint()));
+        let _ = window.set(cc.egui_ctx.clone());
         Ok(Box::new(tabs::Tabs::new(&cc.egui_ctx, files).listen(calls)))
     }))
 }

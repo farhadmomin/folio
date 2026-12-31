@@ -330,11 +330,13 @@ pub fn arrange(mut items: Vec<Item>, area: [f32; 2], around: &Around, book: &mut
 fn side_by_side(a: Vec<Item>, b: Vec<Item>, around: &Around, book: &mut Book, deep: usize) -> Columns {
     let mut parts: Vec<Part> = vec![];
     let mut running = true;
-    for v in [a, b] {
-        let r = v.iter().skip(1).fold(v[0].r(), |r, i| join(&r, &i.r()));
+    let both = [&a, &b].map(|v| v.iter().skip(1).fold(v[0].r(), |r, i| join(&r, &i.r())));
+    for (n, v) in [a, b].into_iter().enumerate() {
+        let (r, other) = (both[n], both[1 - n]);
         let holds = |f: &Box4| f[0] <= r[0] + 2.0 && f[2] >= r[2] - 2.0 && f[1] <= r[1] + 3.0 && f[3] >= r[3] - 3.0;
         // The smallest box around it, if it is not around everything.
-        let fill = around.fills.iter().filter(|f| holds(&f.0)).min_by(|a, b| size(&a.0).total_cmp(&size(&b.0)));
+        let all = |f: &Box4| f[0] <= other[0] + 2.0 && f[2] >= other[2] - 2.0;
+        let fill = around.fills.iter().filter(|f| holds(&f.0) && !all(&f.0)).min_by(|a, b| size(&a.0).total_cmp(&size(&b.0)));
         let mut long: Vec<usize> = v.iter().filter_map(|i| i.seg()).map(chars).collect();
         long.sort_unstable();
         let typical = long.get(long.len() / 2).copied().unwrap_or(0);
@@ -361,10 +363,13 @@ fn side_by_side(a: Vec<Item>, b: Vec<Item>, around: &Around, book: &mut Book, de
             (parts[i].r[0], parts[i - 1].r[2]) = (x, x);
         }
     }
+    for p in &mut parts {
+        p.r[2] = p.r[2].max(p.r[0] + 1.0);
+    }
     let wide: Vec<f32> = parts.iter().map(|p| p.r[2] - p.r[0]).collect();
     let even = wide.iter().fold(f32::MIN, |a, b| a.max(*b)) < wide.iter().fold(f32::MAX, |a, b| a.min(*b)) * 1.35;
     let r = parts.iter().skip(1).fold(parts[0].r, |a, p| join(&a, &p.r));
-    Columns { r, parts, paper: running && even && deep == 0 }
+    Columns { r, parts, paper: running && even }
 }
 
 pub fn size(r: &Box4) -> f32 {
@@ -532,7 +537,7 @@ fn bullet(l: &mut Line, around: &Around) {
     }
     l.bullet = Some(kind);
     l.inner = b.r[0];
-    if l.text[i + 1..k].iter().any(|c| c.s == "\t") {
+    if l.text[i + 1..k].iter().any(|c| c.s == "\t") && !l.stops.is_empty() {
         l.stops.remove(0);
     }
     l.text.drain(..k);

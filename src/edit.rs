@@ -65,12 +65,71 @@ fn rebuild(d: &mut Document, order: &[ObjectId]) -> Res<()> {
     let r = d.get_dictionary_mut(root).map_err(e)?;
     r.set("Count", kids.len() as i64);
     r.set("Kids", kids);
+    // Every page has its own copy by now, and pages from another file must not take these over.
+    for key in ["Resources", "MediaBox", "CropBox", "Rotate"] {
+        r.remove(key.as_bytes());
+    }
     Ok(())
+}
+
+/// Take pages that are no longer listed out of the file for good, with what only they used and their form fields.
+fn forget(d: &mut Document, gone: &[ObjectId]) {
+    let refs = |d: &Document, o: Option<&Object>| -> Vec<ObjectId> {
+        let list = match o {
+            Some(Object::Reference(r)) => d.get_object(*r).ok().and_then(|a| a.as_array().ok()),
+            Some(Object::Array(a)) => Some(a),
+            _ => None,
+        };
+        list.into_iter().flatten().filter_map(|o| o.as_reference().ok()).collect()
+    };
+    let mut out: std::collections::HashSet<ObjectId> = Default::default();
+    for id in gone {
+        if let Ok(p) = d.get_dictionary(*id) {
+            out.extend(refs(d, p.get(b"Annots").ok()));
+        }
+        d.objects.remove(id);
+    }
+    // A field that lost all its boxes goes too, or what was filled in would stay behind.
+    for _ in 0..8 {
+        if out.is_empty() {
+            break;
+        }
+        for id in &out {
+            d.objects.remove(id);
+        }
+        let mut empty = vec![];
+        for (id, o) in d.objects.iter_mut() {
+            let list = match o {
+                Object::Array(a) => Some(a),
+                Object::Dictionary(x) => {
+                    let field = x.has(b"T");
+                    let mut cut = |k: &[u8]| {
+                        let Ok(Object::Array(a)) = x.get_mut(k) else { return false };
+                        let n = a.len();
+                        a.retain(|o| !o.as_reference().is_ok_and(|r| out.contains(&r)));
+                        a.len() < n && a.is_empty()
+                    };
+                    if cut(b"Kids") && field {
+                        empty.push(*id);
+                    }
+                    cut(b"Fields");
+                    None
+                }
+                _ => None,
+            };
+            if let Some(a) = list {
+                a.retain(|o| !o.as_reference().is_ok_and(|r| out.contains(&r)));
+            }
+        }
+        out = empty.into_iter().collect();
+    }
+    d.prune_objects();
 }
 
 pub fn rotate(d: &mut Document, n: usize, by: i64) -> Res<()> {
     let id = page(d, n)?;
-    let cur = inherited(d, id, b"Rotate").and_then(|o| o.as_i64().ok()).unwrap_or(0);
+    let turn = inherited(d, id, b"Rotate").map(|o| d.dereference(&o).map_or(o.clone(), |v| v.1.clone()));
+    let cur = turn.and_then(|o| o.as_i64().ok().or(o.as_float().ok().map(|f| f.round() as i64))).unwrap_or(0);
     d.get_dictionary_mut(id).map_err(e)?.set("Rotate", (cur + by).rem_euclid(360));
     Ok(())
 }
@@ -80,8 +139,12 @@ pub fn delete(d: &mut Document, n: usize) -> Res<()> {
     if p.len() < 2 || n >= p.len() {
         return Err("A PDF needs at least one page.".into());
     }
-    p.remove(n);
-    rebuild(d, &p)
+    let id = p.remove(n);
+    rebuild(d, &p)?;
+    if !p.contains(&id) {
+        forget(d, &[id]);
+    }
+    Ok(())
 }
 
 pub fn move_page(d: &mut Document, from: usize, to: usize) -> Res<()> {
@@ -117,13 +180,24 @@ pub fn extract(d: &Document, wanted: &[usize]) -> Res<Vec<u8>> {
             ids.push(id);
         }
     }
+    let gone: Vec<ObjectId> = pages(&c).into_iter().filter(|p| !ids.contains(p)).collect();
     rebuild(&mut c, &ids)?;
     if let Ok(cat) = c.catalog_mut() {
-        for k in [&b"Outlines"[..], b"AcroForm", b"StructTreeRoot", b"Names", b"Dests"] {
+        for k in [&b"Outlines"[..], b"AcroForm", b"StructTreeRoot", b"Names", b"Dests", b"OpenAction"] {
             cat.remove(k);
         }
     }
-    c.prune_objects();
+    // The form is gone, and a box must not lead to the boxes of the pages left out.
+    let boxes: Vec<ObjectId> = ids.iter().flat_map(|p| c.get_page_annotations(*p).unwrap_or_default().into_iter().filter_map(|a| a.get(b"Parent").and_then(Object::as_reference).ok()).collect::<Vec<_>>()).collect();
+    for mut b in boxes {
+        for _ in 0..16 {
+            let Ok(f) = c.get_dictionary_mut(b) else { break };
+            f.remove(b"Kids");
+            let Ok(up) = f.get(b"Parent").and_then(Object::as_reference) else { break };
+            b = up;
+        }
+    }
+    forget(&mut c, &gone);
     save(&mut c)
 }
 
@@ -156,10 +230,23 @@ pub fn text_layer(d: &mut Document, n: usize, to_screen: Affine, words: &[crate:
     let mut lost = 0;
     // Close the state saved in front of the old content, whatever that content left behind.
     let mut c = b"\nQ q BT 3 Tr ".to_vec();
+    let mut wide = false;
     for w in words {
-        let code = escape(&w.s);
-        lost += code.iter().filter(|b| **b == b'?').count() - w.s.matches('?').count();
-        let natural = crate::engine::width(&w.s) as f32 * w.size;
+        // Words outside Western European writing go in a font that holds every letter.
+        let plain = w.s.chars().all(|c| ansi(c).is_some());
+        let code = if plain {
+            let mut v = vec![b'('];
+            v.extend(escape(&w.s));
+            v.extend(b" )");
+            v
+        } else {
+            wide = true;
+            lost += w.s.chars().filter(|c| *c as u32 > 0xFFFF).count();
+            let units = w.s.chars().chain([' ']).map(|c| format!("{:04X}", if c as u32 > 0xFFFF { '?' as u32 } else { c as u32 }));
+            format!("<{}>", units.collect::<String>()).into_bytes()
+        };
+        // Each letter of that font is as wide as it is high.
+        let natural = if plain { crate::engine::width(&w.s) as f32 * w.size } else { w.s.chars().count() as f32 * w.size };
         let (dx, dy) = (w.to[0] - w.from[0], w.to[1] - w.from[1]);
         let long = dx.hypot(dy);
         if natural <= 0.0 || w.size <= 0.0 || long <= 0.0 {
@@ -171,13 +258,13 @@ pub fn text_layer(d: &mut Document, n: usize, to_screen: Affine, words: &[crate:
         let stretch = (long / natural * 100.0).clamp(10.0, 400.0);
         c.extend(
             format!(
-                "/FolioOcr {:.2} Tf {stretch:.1} Tz {:.4} {:.4} {:.4} {:.4} {:.2} {:.2} Tm (",
-                w.size, u.x, u.y, v.x, v.y, p.x, p.y
+                "/FolioOcr{} {:.2} Tf {stretch:.1} Tz {:.4} {:.4} {:.4} {:.4} {:.2} {:.2} Tm ",
+                if plain { "" } else { "U" }, w.size, u.x, u.y, v.x, v.y, p.x, p.y
             )
             .bytes(),
         );
         c.extend(code);
-        c.extend(b" ) Tj ");
+        c.extend(b" Tj ");
     }
     c.extend(b"ET Q");
 
@@ -192,6 +279,9 @@ pub fn text_layer(d: &mut Document, n: usize, to_screen: Affine, words: &[crate:
         "FolioOcr",
         dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" },
     );
+    if wide {
+        fonts.set("FolioOcrU", every_letter(d));
+    }
     res.set("Font", fonts);
     let mut all: Vec<Object> = vec![d.add_object(Stream::new(dictionary! {}, b"q\n".to_vec())).into()];
     all.extend(d.get_page_contents(id).into_iter().map(Object::from));
@@ -200,6 +290,37 @@ pub fn text_layer(d: &mut Document, n: usize, to_screen: Affine, words: &[crate:
     p.set("Resources", res);
     p.set("Contents", all);
     Ok(lost)
+}
+
+/// A font for unseen text in any writing: each letter is stored by its number in Unicode. The document gets it once.
+fn every_letter(d: &mut Document) -> Object {
+    const NAME: &[u8] = b"FolioEveryLetter";
+    let old = d.objects.iter().find(|(_, o)| o.as_dict().is_ok_and(|f| f.get(b"Subtype").and_then(Object::as_name).is_ok_and(|s| s == b"Type0") && f.get(b"BaseFont").and_then(Object::as_name).is_ok_and(|n| n == NAME)));
+    if let Some((id, _)) = old {
+        return (*id).into();
+    }
+    let mut map = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def /CMapName /Adobe-Identity-UCS def /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange\n".to_string();
+    for part in (0..256).collect::<Vec<u32>>().chunks(100) {
+        map += &format!("{} beginbfrange\n", part.len());
+        map.extend(part.iter().map(|h| format!("<{h:02X}00> <{h:02X}FF> <{h:02X}00>\n")));
+        map += "endbfrange\n";
+    }
+    map += "endcmap CMapName currentdict /CMap defineresource pop end end";
+    let map = d.add_object(Stream::new(dictionary! {}, map.into_bytes()));
+    let info = dictionary! { "Registry" => Object::string_literal("Adobe"), "Ordering" => Object::string_literal("Identity"), "Supplement" => 0 };
+    let about = d.add_object(dictionary! {
+        "Type" => "FontDescriptor", "FontName" => Object::Name(NAME.to_vec()), "Flags" => 4, "FontBBox" => vec![0.into(), (-200).into(), 1000.into(), 800.into()],
+        "ItalicAngle" => 0, "Ascent" => 800, "Descent" => -200, "CapHeight" => 700, "StemV" => 80,
+    });
+    let inner = d.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "CIDFontType2", "BaseFont" => Object::Name(NAME.to_vec()), "CIDSystemInfo" => info,
+        "FontDescriptor" => about, "DW" => 1000, "CIDToGIDMap" => "Identity",
+    });
+    d.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type0", "BaseFont" => Object::Name(NAME.to_vec()), "Encoding" => "Identity-H",
+        "DescendantFonts" => vec![inner.into()], "ToUnicode" => map,
+    })
+    .into()
 }
 
 /// One of the fonts every PDF program has.
@@ -211,7 +332,18 @@ pub fn helvetica(kind: &str) -> Dictionary {
 pub fn ansi(c: char) -> Option<u8> {
     Some(match c {
             '€' => 0x80,
+            '‚' => 0x82,
+            'ƒ' => 0x83,
+            '„' => 0x84,
             '…' => 0x85,
+            '†' => 0x86,
+            '‡' => 0x87,
+            'ˆ' => 0x88,
+            '‰' => 0x89,
+            'Š' => 0x8A,
+            '‹' => 0x8B,
+            'Œ' => 0x8C,
+            'Ž' => 0x8E,
             '‘' => 0x91,
             '’' => 0x92,
             '“' => 0x93,
@@ -219,10 +351,25 @@ pub fn ansi(c: char) -> Option<u8> {
             '•' => 0x95,
             '–' => 0x96,
             '—' => 0x97,
+            '˜' => 0x98,
             '™' => 0x99,
+            'š' => 0x9A,
+            '›' => 0x9B,
+            'œ' => 0x9C,
+            'ž' => 0x9E,
+            'Ÿ' => 0x9F,
             c if (32..127).contains(&(c as u32)) || (160..256).contains(&(c as u32)) => c as u32 as u8,
             _ => return None,
     })
+}
+
+/// Whether text can be written with the fonts every PDF program has. If not, the letter that cannot.
+pub fn latin(s: &str) -> Res<()> {
+    match s.chars().find(|c| !matches!(c, '\n' | '\r') && ansi(*c).is_none()) {
+        Some('\t') => Err("A tab cannot be written here. Use spaces.".into()),
+        Some(c) => Err(format!("“{c}” cannot be written here. Only Western letters work.")),
+        None => Ok(()),
+    }
 }
 
 pub fn escape(s: &str) -> Vec<u8> {
@@ -240,6 +387,12 @@ pub fn escape(s: &str) -> Vec<u8> {
 /// Add a mark as a standard annotation with its own appearance stream.
 /// `to_screen` is the page's PDF-to-screen transform.
 pub fn mark(d: &mut Document, n: usize, to_screen: Affine, m: &Mark, col: [f32; 3]) -> Res<()> {
+    // Better to say so than to put question marks on the page.
+    match m {
+        Mark::Text(_, s, _) => latin(s)?,
+        Mark::Stamp(_, word, below) => latin(&format!("{word}{below}"))?,
+        _ => {}
+    }
     let id = page(d, n)?;
     let inv = to_screen.inverse();
     let pt = |x: f32, y: f32| inv * Point::new(x as f64, y as f64);
