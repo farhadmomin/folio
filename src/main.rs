@@ -1500,12 +1500,28 @@ impl Folio {
     }
 }
 
+/// The name under which Windows knows an installed Folio. A build made to try the setup gets another name, so that
+/// it stays apart from the real one: its own entries, icons and list of places.
+pub const ID: &str = match option_env!("FOLIO_ID") { Some(id) => id, None => "Folio" };
+
 fn main() -> eframe::Result {
-    if std::env::args_os().nth(1).is_some_and(|a| a == "--uninstall") {
+    let first = std::env::args_os().nth(1).unwrap_or_default();
+    if first == "--uninstall" {
         uninstall::run(std::env::args_os().nth(2).is_some_and(|a| a == "--quiet"));
         return Ok(());
     }
-    if let Ok(exe) = std::env::current_exe() { update::tidy(&exe); }
+    if first == "--register" {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        if let Err(e) = uninstall::register_from(&args) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        update::tidy(&exe);
+        uninstall::refresh(&exe);
+    }
     // "--window" asks for a new window, even if PDFs usually go to a tab of the open one.
     let mut files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let own = files.first().is_some_and(|a| a.as_os_str() == "--window");

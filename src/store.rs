@@ -17,7 +17,7 @@ pub fn folder() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join(format!("folio-test-{}-store", std::process::id()));
     }
-    std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("Folio")
+    std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join(crate::ID)
 }
 
 pub fn key(p: &Path) -> String {

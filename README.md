@@ -249,10 +249,19 @@ with a password has to lose the password in Word first.
 
 ## Install
 
-`folio-setup.exe` installs Folio for the current user, without administrator rights, in
-`%LOCALAPPDATA%\Programs\Folio`. It adds a Start menu shortcut and an entry under **Open with** for PDFs, but does not
-change the default PDF program. Remove it in **Settings > Apps**. The setup is not signed, so Windows may warn about an
-unknown publisher.
+`folio-setup.exe` installs Folio for the current user, without administrator rights. Its window asks for:
+
+- **The folder**, on any drive. It starts with `%LOCALAPPDATA%\Programs\Folio`, or with the folder Folio is in already.
+  In a folder that holds other things, such as `D:\` or `D:\Programs`, Folio gets a folder of its own.
+- **An icon on the desktop** and **an icon in the Start menu**, each with a tick box.
+
+Folio is then listed under **Open with** for PDFs and in **Settings > Default apps**. The usual PDF program stays the
+one that opens them, until you choose Folio there yourself. Run the setup again to move Folio to another folder or to
+change the icons. Remove it in **Settings > Apps**: the program, its icons and its entries go, and other files in its
+folder stay. The setup is not signed, so Windows may warn about an unknown publisher.
+
+Without a window: `folio-setup.exe /silent`, with `/dir=FOLDER`, `/desktop` or `/nodesktop`, and `/menu` or `/nomenu`.
+An update from inside Folio keeps the folder and the icons.
 
 ## Shortcuts
 
@@ -288,8 +297,9 @@ unknown publisher.
 - `src/edit.rs`: changes to the PDF, using lopdf.
 - `src/retype.rs`: changes text already in a page.
 - `src/redact.rs`: deletes marked content and checks the result.
-- `src/store.rs`: remembered places. `src/update.rs`: updates from GitHub. `src/uninstall.rs`: removes an installed Folio.
-- `setup/`: the setup program, with the packed `folio.exe` inside.
+- `src/store.rs`: remembered places. `src/update.rs`: updates from GitHub. `src/uninstall.rs`: lists an installed Folio in Windows, and removes it.
+- `setup/`: the setup program, with the packed `folio.exe` inside. Build both with `FOLIO_ID` set to another name, such
+  as `FolioTry`, to try the setup next to a real Folio: that copy has its own entries, icons and list of places.
 - `src/links.rs`: reads links and bookmarks. `src/outline.rs`: changes bookmarks.
 - `src/notes.rs`: annotations that can be chosen, moved and rewritten, stamps and measuring.
 - `src/running.rs`: headers, footers, numbers and watermarks. `src/protect.rs`: passwords.

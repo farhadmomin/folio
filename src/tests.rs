@@ -3190,3 +3190,29 @@ fn tour_of_the_window() {
     rest(&mut r);
     r.picture("t-small");
 }
+
+/// Prints the programs that Windows offers under "Open with" for PDFs. FOLIO_SAMPLE names one that has to be there.
+#[test]
+#[ignore]
+fn open_with_for_pdfs() {
+    use windows::Win32::UI::Shell::*;
+    use windows::core::w;
+    let mut names = vec![];
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        for filter in [ASSOC_FILTER_RECOMMENDED, ASSOC_FILTER_NONE] {
+            let all = SHAssocEnumHandlers(w!(".pdf"), filter).unwrap();
+            loop {
+                let mut one = [None];
+                let mut n = 0;
+                if all.Next(&mut one, Some(&mut n)).is_err() || n == 0 { break; }
+                let h = one[0].take().unwrap();
+                names.push((filter == ASSOC_FILTER_RECOMMENDED, h.GetUIName().unwrap().to_string().unwrap(), h.GetName().unwrap().to_string().unwrap()));
+            }
+        }
+    }
+    for n in &names { println!("{}  {}  ({})", if n.0 { "recommended" } else { "all        " }, n.1, n.2); }
+    if let Ok(want) = std::env::var("FOLIO_SAMPLE") {
+        assert!(names.iter().any(|n| n.0 && n.1 == want), "{want} is not offered");
+    }
+}
